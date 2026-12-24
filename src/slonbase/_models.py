@@ -96,6 +96,23 @@ class HistoryEntry:
 
 
 @dataclass
+class RecordEvent:
+    """A change of a record, as it happens."""
+
+    action: str
+    """``create``, ``update`` or ``delete``."""
+    record: Record
+
+
+@dataclass
+class Message:
+    """What came on a realtime topic."""
+
+    topic: str
+    data: Any
+
+
+@dataclass
 class ImportResult:
     """What a bulk import did."""
 

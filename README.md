@@ -35,7 +35,7 @@ async with AsyncSlonbase("https://app.example.com") as sb:
 ```
 
 > Before 1.0, a minor version can change the API: see the [changelog](CHANGELOG.md). It is tested
-> with slonbase 2.8. Realtime isn't in it yet.
+> with slonbase 2.8.
 
 ## Records
 
@@ -119,6 +119,32 @@ print(result.imported, result.failed, result.errors)
 for change in sb.collection("invoices").get_history("RECORD_ID").items:
     print(change.action, change.created, change.actor, change.before, change.after)
 ```
+
+## Realtime
+
+A subscription is a loop over the changes, as they happen:
+
+```python
+with sb.collection("posts").subscribe(filter='status = "live"') as events:
+    for event in events:
+        print(event.action, event.record.id)  # create, update or delete
+```
+
+```python
+async with sb.collection("posts").subscribe("RECORD_ID") as events:  # with AsyncSlonbase
+    async for event in events:
+        ...
+```
+
+`sb.topic("room-1").subscribe()` gives the messages of a topic of your own, which SQL or a hook
+sends, and `sb.realtime.subscribe("posts/*", "custom/room-1")` several topics over one connection.
+
+- A lost connection comes back by itself, but what happened in between isn't sent again. Give
+  `subscribe()` an `on_reconnect` function that loads your data anew.
+- Each subscription has a connection of its own, and sees what whoever was signed in when it
+  connected may see.
+- The loop of the blocking client holds its thread. To end it from another one, call
+  `events.close()`.
 
 ## Signing in
 

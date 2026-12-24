@@ -13,6 +13,7 @@ from .._encode import Form, make_filter, query_string, to_body
 from .._errors import SlonbaseError
 from .._version import __version__
 from .batch import Batch
+from .realtime import RealtimeService, Topic
 from .records import RecordService
 from .services import (
     BackupService,
@@ -69,6 +70,7 @@ class Slonbase:
         self._owns_http = http_client is None
         self._http = http_client or httpx.Client()
 
+        self.realtime = RealtimeService(self)
         self.files = FileService(self)
         self.collections = CollectionService(self)
         self.settings = SettingsService(self)
@@ -124,6 +126,11 @@ class Slonbase:
         """The records of a collection, by its name or id."""
         return RecordService(self, id_or_name)
 
+    def topic(self, name: str) -> Topic:
+        """Messages on a realtime topic of your own, sent by SQL or a hook. The server's settings
+        say who may receive them. Needs slonbase 2.8."""
+        return Topic(self, name)
+
     def create_batch(self) -> Batch:
         """Several creates, updates, upserts and deletes that all apply, or none."""
         return Batch(self)
@@ -164,8 +171,12 @@ class Slonbase:
         body: Mapping[str, Any] | str | Form | Iterable[bytes] | None = None,
         headers: Mapping[str, str] | None = None,
         slow: bool = False,
+        stream: float | None = None,
     ) -> httpx.Response:
-        """``slow``: the server may take any time to answer, unless a timeout was turned off."""
+        """
+        :param slow: The server may take any time to answer.
+        :param stream: Leaves the answer to be read, waiting so many seconds at a time.
+        """
         url = self.build_url(path)
         search = query_string({**self._query, **(query or {})})
         if search:
@@ -177,7 +188,7 @@ class Slonbase:
         sent.update(self._headers)
         sent.update(headers)
 
-        timeout = httpx.Timeout(self.timeout, read=None) if slow else httpx.Timeout(self.timeout)
+        timeout = httpx.Timeout(self.timeout, read=None if slow else stream or self.timeout)
         content = to_body(body) if isinstance(body, Mapping) else body
         try:
             if isinstance(content, Form):
@@ -188,7 +199,9 @@ class Slonbase:
                 if content is not None:
                     sent.setdefault("Content-Type", "application/json")
                 request = self._http.build_request(method, url, headers=sent, content=content, timeout=timeout)
-            response = self._http.send(request)
+            response = self._http.send(request, stream=stream is not None)
+            if stream is not None and not response.is_success:
+                response.read()
         except httpx.HTTPError as error:
             message = str(error) or f"The request failed: {type(error).__name__}."
             raise SlonbaseError(message, url=url) from error

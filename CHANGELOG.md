@@ -3,6 +3,12 @@
 The versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version can
 change the API.
 
+## 0.2.0
+
+- Realtime: `collection(...).subscribe()` for changes of records, `topic(...).subscribe()` for
+  messages of your own, and `realtime.subscribe()` for several topics over one connection. A lost
+  connection comes back by itself.
+
 ## 0.1.0
 
 The first version, with a blocking client (`Slonbase`) and one for asyncio (`AsyncSlonbase`).

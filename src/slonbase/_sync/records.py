@@ -1,7 +1,7 @@
 # Generated from ../_async by scripts/generate_sync.py: change that file, not this one.
 from __future__ import annotations
 
-from collections.abc import Iterator, Iterable, Mapping
+from collections.abc import Iterator, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
@@ -15,10 +15,13 @@ from .._models import (
     ImportResult,
     ListResult,
     Record,
+    RecordEvent,
     to_history,
     to_list,
     to_record,
 )
+from .._sse import topic_key
+from .realtime import Subscription
 
 if TYPE_CHECKING:
     from .client import Slonbase
@@ -150,6 +153,30 @@ class RecordService:
         self._client.send(self._one(id), method="DELETE")
         if self._is_signed_in(id):
             self._client.auth_store.clear()
+
+    # --- realtime ----------------------------------------------------------------------------------
+
+    def subscribe(
+        self,
+        topic: str = "*",
+        *,
+        filter: str | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+        on_reconnect: Callable[[], object] | None = None,
+    ) -> Subscription[RecordEvent]:
+        """Listens to the changes of every record (``"*"``) or of one (its id)::
+
+            with sb.collection("posts").subscribe() as events:
+                for event in events:
+                    print(event.action, event.record.id)
+
+        :param on_reconnect: Runs when a lost connection is back. Events from the time between
+            aren't sent again, so this is where to load your data anew.
+        """
+        name = f"{self.id_or_name}/{topic}"
+        key = topic_key(name, {"filter": filter, "expand": joined(expand), "fields": joined(fields)})
+        return Subscription(self._client, {key: name}, _to_event, on_reconnect)
 
     # --- what slonbase adds ------------------------------------------------------------------------
 
@@ -450,6 +477,10 @@ class RecordService:
         if expand:
             merged["expand"] = Record(expand)
         store.save(store.token, merged)
+
+
+def _to_event(_: str, data: Any) -> RecordEvent:
+    return RecordEvent(data["action"], to_record(data["record"]))
 
 
 def _shape(expand: Texts | None, fields: Texts | None) -> dict[str, str | None]:

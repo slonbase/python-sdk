@@ -10,7 +10,9 @@ from ._models import (
     HistoryEntry,
     ImportResult,
     ListResult,
+    Message,
     Record,
+    RecordEvent,
 )
 from ._sync.client import Slonbase
 from ._version import __version__
@@ -25,7 +27,9 @@ __all__ = [
     "HistoryEntry",
     "ImportResult",
     "ListResult",
+    "Message",
     "Record",
+    "RecordEvent",
     "Slonbase",
     "SlonbaseError",
     "__version__",

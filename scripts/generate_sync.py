@@ -13,8 +13,12 @@ TARGET = SOURCE.parent / "_sync"
 HEADER = "# Generated from ../_async by scripts/generate_sync.py: change that file, not this one.\n"
 
 REPLACEMENTS = [
+    (r".*# async only\n", ""),
+    (r"\bfrom anyio import sleep\b", "from time import sleep"),
+    (r"\bStopAsyncIteration\b", "StopIteration"),
+    (r"\b__a(iter|next)__\b", r"__\1__"),
+    (r"\ba(iter_bytes|read)\b", r"\1"),
     (r"\basync (def|with|for)\b", r"\1"),
-    (r"``async with``", "``with``"),
     (r"\bawait ", ""),
     (r"\bAsync(?=[A-Z])", ""),
     (r"\baclose\b", "close"),
