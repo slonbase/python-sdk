@@ -1,0 +1,478 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Iterable, Mapping
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any
+
+from .._auth_store import AuthStore, token_payload
+from .._encode import Texts, joined, make_filter, number, segment, to_json
+from .._errors import not_found
+from .._models import (
+    AggregateResult,
+    AuthResult,
+    HistoryEntry,
+    ImportResult,
+    ListResult,
+    Record,
+    to_history,
+    to_list,
+    to_record,
+)
+
+if TYPE_CHECKING:
+    from .client import AsyncSlonbase
+
+_CHUNK = 256 * 1024
+
+
+class AsyncRecordService:
+    """The records of one collection: reading, writing and signing in."""
+
+    def __init__(self, client: AsyncSlonbase, id_or_name: str) -> None:
+        if not id_or_name:
+            raise ValueError("A collection needs a name.")
+        self._client = client
+        self.id_or_name = id_or_name
+        self._collection_path = f"/api/collections/{segment(id_or_name)}"
+        self._path = f"{self._collection_path}/records"
+
+    # --- reading and writing -----------------------------------------------------------------------
+
+    async def get_list(
+        self,
+        page: int = 1,
+        per_page: int = 30,
+        *,
+        filter: str | None = None,
+        sort: Texts | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+        skip_total: bool = False,
+    ) -> ListResult[Record]:
+        """One page of the records.
+
+        :param filter: A condition; put values in it with ``sb.filter()``.
+        :param sort: Fields to sort by, ``-`` for descending: ``"-created,title"``.
+        :param expand: Relations to include.
+        :param fields: Fields to return, in place of all.
+        :param skip_total: Doesn't count the total, which makes large lists faster.
+        """
+        query = {
+            "page": page,
+            "perPage": per_page,
+            "filter": filter,
+            "sort": joined(sort),
+            "expand": joined(expand),
+            "fields": joined(fields),
+            "skipTotal": True if skip_total else None,
+        }
+        return to_list(await self._client.send(self._path, query=query))
+
+    async def get_full_list(
+        self,
+        *,
+        batch: int = 1000,
+        filter: str | None = None,
+        sort: Texts | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> list[Record]:
+        """Every record, asked for ``batch`` at a time."""
+        if batch < 1:
+            raise ValueError("`batch` must be more than 0.")
+        items: list[Record] = []
+        page = 1
+        while True:
+            result = await self.get_list(
+                page, batch, filter=filter, sort=sort, expand=expand, fields=fields, skip_total=True
+            )
+            items += result.items
+            # (the server may give fewer at a time than asked for)
+            if not result.items or len(result.items) < result.per_page:
+                return items
+            page += 1
+
+    async def get_first_list_item(
+        self,
+        filter: str,
+        *,
+        sort: Texts | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> Record:
+        """The first record a filter finds; a ``SlonbaseError`` with status 404 when there is none."""
+        result = await self.get_list(1, 1, filter=filter, sort=sort, expand=expand, fields=fields, skip_total=True)
+        if not result.items:
+            raise not_found(self._client.build_url(self._path))
+        return result.items[0]
+
+    async def get_one(self, id: str, *, expand: Texts | None = None, fields: Texts | None = None) -> Record:
+        return to_record(await self._client.send(self._one(id), query=_shape(expand, fields)))
+
+    async def create(
+        self, body: Mapping[str, Any], *, expand: Texts | None = None, fields: Texts | None = None
+    ) -> Record:
+        """Creates a record. A file is an open file, a ``Path`` or a ``FileUpload``."""
+        return to_record(await self._client.send(self._path, method="POST", body=body, query=_shape(expand, fields)))
+
+    async def update(
+        self, id: str, body: Mapping[str, Any], *, expand: Texts | None = None, fields: Texts | None = None
+    ) -> Record:
+        """Changes a record. When it is the signed-in one, ``auth_store.record`` changes with it."""
+        query = _shape(expand, fields)
+        record = to_record(await self._client.send(self._one(id), method="PATCH", body=body, query=query))
+        self._keep_signed_in(id, record)
+        return record
+
+    async def upsert(
+        self,
+        body: Mapping[str, Any],
+        *,
+        on_conflict: Texts | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> Record:
+        """Updates the record with the body's ``id``, or creates one. With ``on_conflict``, the
+        record is found by the fields of a unique index instead::
+
+            upsert({"sku": "A-100", "price": 12}, on_conflict="sku")
+
+        Needs slonbase 2.8.
+        """
+        query = {"onConflict": joined(on_conflict), **_shape(expand, fields)}
+        record = to_record(await self._client.send(self._path, method="PUT", body=body, query=query))
+        self._keep_signed_in(str(record.get("id", "")), record)
+        return record
+
+    async def delete(self, id: str) -> None:
+        """Deletes a record. When it is the signed-in one, this signs out."""
+        await self._client.send(self._one(id), method="DELETE")
+        if self._is_signed_in(id):
+            self._client.auth_store.clear()
+
+    # --- what slonbase adds ------------------------------------------------------------------------
+
+    async def aggregate(
+        self,
+        aggregate: Texts = "count()",
+        *,
+        group_by: Texts | None = None,
+        filter: str | None = None,
+        sort: Texts | None = None,
+        page: int = 1,
+        per_page: int = 30,
+    ) -> AggregateResult:
+        """Counts, sums, averages and extremes, calculated by the database over the records the
+        caller may list::
+
+            aggregate(["count()", "sum(amount) as total"], group_by="status", sort="-total")
+
+        Needs slonbase 2.8.
+        """
+        query = {
+            "aggregate": joined(aggregate),
+            "groupBy": joined(group_by),
+            "filter": filter,
+            "sort": joined(sort),
+            "page": page,
+            "perPage": per_page,
+        }
+        data = await self._client.send(f"{self._collection_path}/aggregate", query=query)
+        return AggregateResult(items=data["items"], page=data["page"], per_page=data["perPage"])
+
+    async def search(
+        self,
+        text: str,
+        search_in: Texts,
+        *,
+        page: int = 1,
+        per_page: int = 30,
+        filter: str | None = None,
+        sort: Texts = "-@rank",
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> ListResult[Record]:
+        """Full-text search, the best match first. The text can be what a user typed: quotes make a
+        phrase, ``or`` an alternative and ``-`` leaves a word out. Needs slonbase 2.8.
+
+        :param search_in: The fields of a full-text index of the collection: all of them, in any order.
+        """
+        if not search_in:
+            raise ValueError("`search_in` must name the fields of a full-text index.")
+        # (a backslash means nothing in a search, and a filter can't end a text with one)
+        words = text.replace("\\", " ")
+        match = make_filter("fts({:fields}, {:words}) = true", {"fields": joined(search_in), "words": words})
+        # (the closing parenthesis on a line of its own: a filter may end in a comment)
+        both = f"{match} && ({filter}\n)" if filter and filter.strip() else match
+        return await self.get_list(page, per_page, filter=both, sort=sort, expand=expand, fields=fields)
+
+    async def nearest(
+        self,
+        field: str,
+        target: Iterable[float] | Mapping[str, float],
+        *,
+        page: int = 1,
+        per_page: int = 30,
+        filter: str | None = None,
+        sort: Texts | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> ListResult[Record]:
+        """The records closest to a vector or a place first, by a ``vector``, ``geoPoint`` or
+        ``geography`` field. Needs slonbase 2.8.
+
+        :param target: The numbers of a vector (a NumPy array works too), or a place:
+            ``{"lon": 23.32, "lat": 42.69}`` or ``(lon, lat)``.
+        :param sort: Orders the records at the same distance.
+        """
+        values = (target["lon"], target["lat"]) if isinstance(target, Mapping) else target
+        numbers = [float(value) for value in values]
+        if not numbers:
+            raise ValueError("`target` must have numbers.")
+        # (the database keeps vectors with 9 digits at most: more only make the address longer)
+        shown = [number(float(f"{n:.9g}") if len(numbers) > 2 else n) for n in numbers]
+        order = f"@nearest({field},[{','.join(shown)}])"
+        if sort:
+            order += f",{joined(sort)}"
+        return await self.get_list(page, per_page, filter=filter, sort=order, expand=expand, fields=fields)
+
+    async def get_history(self, id: str, *, page: int = 1, per_page: int = 30) -> ListResult[HistoryEntry]:
+        """The changes of a record, the newest first, with who made them. The collection must have
+        ``history`` turned on. Needs slonbase 2.8."""
+        query = {"page": page, "perPage": per_page}
+        return to_list(await self._client.send(f"{self._one(id)}/history", query=query), to_history)
+
+    async def import_records(
+        self,
+        data: Iterable[Mapping[str, Any]] | str | bytes | Path | IO[bytes],
+        *,
+        format: str | None = None,
+        atomic: bool = False,
+        realtime: bool = False,
+    ) -> ImportResult:
+        """Loads many records at once, for superusers. Rows that fail are listed in the answer, and
+        the others are loaded unless ``atomic`` is set. API rules and hooks don't run. Needs
+        slonbase 2.8.
+
+        :param data: Records, of which a generator is sent as it goes; or CSV or NDJSON as a text,
+            bytes, a ``Path`` or an open binary file.
+        :param format: ``csv`` or ``ndjson``, for anything but records.
+        :param atomic: Loads nothing if any row fails.
+        :param realtime: Sends realtime events for the new records.
+        """
+        is_content = isinstance(data, (str, bytes, bytearray, Path)) or hasattr(data, "read")
+        if not is_content:
+            format = "ndjson"
+        elif format not in ("csv", "ndjson"):
+            raise ValueError('`format` must be "csv" or "ndjson".')
+        response = await self._client._request(
+            "POST",
+            f"{self._collection_path}/import",
+            query={"format": format, "atomic": atomic or None, "realtime": realtime or None},
+            body=_chunks(data),
+            headers={"Content-Type": "text/csv" if format == "csv" else "application/x-ndjson"},
+            slow=True,
+        )
+        result = response.json()
+        return ImportResult(result["imported"], result["failed"], result["errors"])
+
+    async def refresh(self) -> None:
+        """Runs a materialized view's query again, for superusers. Needs slonbase 2.8."""
+        await self._client._request("POST", f"{self._collection_path}/refresh", slow=True)
+
+    # --- signing in --------------------------------------------------------------------------------
+
+    async def list_auth_methods(self) -> dict[str, Any]:
+        """The ways to sign in to this collection."""
+        methods: dict[str, Any] = await self._client.send(f"{self._collection_path}/auth-methods")
+        return methods
+
+    async def auth_with_password(
+        self,
+        identity: str,
+        password: str,
+        *,
+        mfa_id: str | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> AuthResult:
+        """Signs in with an email (or another identity field) and a password. When a second factor
+        is needed, this raises a ``SlonbaseError`` with status 401, whose ``response["mfaId"]`` goes
+        with the second sign-in."""
+        body = {"identity": identity, "password": password}
+        return await self._sign_in("auth-with-password", body, mfa_id, expand, fields)
+
+    async def request_otp(self, email: str) -> str:
+        """Emails a one-time password, and returns the ``otp_id`` to sign in with."""
+        path = f"{self._collection_path}/request-otp"
+        otp_id: str = (await self._client.send(path, method="POST", body={"email": email}))["otpId"]
+        return otp_id
+
+    async def auth_with_otp(
+        self,
+        otp_id: str,
+        password: str,
+        *,
+        mfa_id: str | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> AuthResult:
+        """Signs in with the one-time password that was emailed."""
+        return await self._sign_in("auth-with-otp", {"otpId": otp_id, "password": password}, mfa_id, expand, fields)
+
+    async def auth_with_oauth2_code(
+        self,
+        provider: str,
+        code: str,
+        code_verifier: str,
+        redirect_url: str,
+        *,
+        create_data: Mapping[str, Any] | None = None,
+        mfa_id: str | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> AuthResult:
+        """Signs in with the code an OAuth2 provider gave. ``list_auth_methods()`` has each
+        provider's address and ``codeVerifier``.
+
+        :param create_data: Fields of the record, if this sign-in creates one.
+        """
+        body: dict[str, Any] = {
+            "provider": provider,
+            "code": code,
+            "codeVerifier": code_verifier,
+            "redirectURL": redirect_url,
+        }
+        if create_data:
+            body["createData"] = create_data
+        return await self._sign_in("auth-with-oauth2", body, mfa_id, expand, fields)
+
+    async def auth_refresh(self, *, expand: Texts | None = None, fields: Texts | None = None) -> AuthResult:
+        """Trades the token for a new one, with the record as it is now."""
+        return await self._sign_in("auth-refresh", None, None, expand, fields)
+
+    async def impersonate(self, id: str, duration: int = 0) -> AsyncSlonbase:
+        """A client that acts as a record, for superusers, and shares this one's connections.
+
+        :param duration: How many seconds the token lasts, in place of the collection's setting.
+        """
+        path = f"{self._collection_path}/impersonate/{segment(id)}"
+        data = await self._client.send(path, method="POST", body={"duration": duration})
+        return self._client.with_options(auth_store=AuthStore(data["token"], to_record(data["record"])))
+
+    async def revoke_tokens(self, id: str) -> None:
+        """Signs a record out everywhere: all its tokens stop working. For the record itself, which
+        signs this client out too, or a superuser."""
+        await self._client.send(f"{self._one(id)}/revoke-tokens", method="POST")
+        if self._is_signed_in(id):
+            self._client.auth_store.clear()
+
+    # --- the account -------------------------------------------------------------------------------
+
+    async def request_password_reset(self, email: str) -> None:
+        await self._post("request-password-reset", {"email": email})
+
+    async def confirm_password_reset(self, token: str, password: str, password_confirm: str) -> None:
+        body = {"token": token, "password": password, "passwordConfirm": password_confirm}
+        await self._post("confirm-password-reset", body)
+
+    async def request_verification(self, email: str) -> None:
+        await self._post("request-verification", {"email": email})
+
+    async def confirm_verification(self, token: str) -> None:
+        """Confirms an email. When it is the signed-in record's, ``auth_store.record`` says so too."""
+        await self._post("confirm-verification", {"token": token})
+        store = self._client.auth_store
+        if store.record and self._is_about(token):
+            store.save(store.token, Record({**store.record, "verified": True}))
+
+    async def request_email_change(self, new_email: str) -> None:
+        await self._post("request-email-change", {"newEmail": new_email})
+
+    async def confirm_email_change(self, token: str, password: str) -> None:
+        """Confirms a new email. When it is the signed-in record's, this signs out: its tokens ended."""
+        await self._post("confirm-email-change", {"token": token, "password": password})
+        if self._is_about(token):
+            self._client.auth_store.clear()
+
+    # --- helpers -----------------------------------------------------------------------------------
+
+    def _one(self, id: str) -> str:
+        # (without an id the address would be the list's)
+        if not id:
+            raise not_found(self._client.build_url(f"{self._path}/"))
+        return f"{self._path}/{segment(id)}"
+
+    async def _post(self, action: str, body: Mapping[str, Any]) -> None:
+        await self._client.send(f"{self._collection_path}/{action}", method="POST", body=body)
+
+    async def _sign_in(
+        self,
+        action: str,
+        body: Mapping[str, Any] | None,
+        mfa_id: str | None,
+        expand: Texts | None,
+        fields: Texts | None,
+    ) -> AuthResult:
+        if body is not None and mfa_id:
+            body = {**body, "mfaId": mfa_id}
+        path = f"{self._collection_path}/{action}"
+        data = await self._client.send(path, method="POST", body=body, query=_shape(expand, fields))
+        result = AuthResult(data["token"], to_record(data["record"]), data.get("meta") or {})
+        self._client.auth_store.save(result.token, result.record)
+        return result
+
+    def _is_signed_in(self, id: str) -> bool:
+        record = self._client.auth_store.record
+        return (
+            record is not None
+            and record.get("id") == id
+            and self.id_or_name in (record.get("collectionId"), record.get("collectionName"))
+        )
+
+    def _is_about(self, token: str) -> bool:
+        """Whether a token from an email is for the signed-in record."""
+        record = self._client.auth_store.record
+        payload = token_payload(token)
+        return (
+            record is not None
+            and bool(payload.get("id"))
+            and (payload["id"], payload.get("collectionId")) == (record.get("id"), record.get("collectionId"))
+        )
+
+    def _keep_signed_in(self, id: str, updated: Record) -> None:
+        store = self._client.auth_store
+        if store.record is None or not self._is_signed_in(id):
+            return
+        merged = Record({**store.record, **updated})
+        expand = {**(store.record.get("expand") or {}), **(updated.get("expand") or {})}
+        if expand:
+            merged["expand"] = Record(expand)
+        store.save(store.token, merged)
+
+
+def _shape(expand: Texts | None, fields: Texts | None) -> dict[str, str | None]:
+    return {"expand": joined(expand), "fields": joined(fields)}
+
+
+async def _chunks(data: Any) -> AsyncIterator[bytes]:
+    """The body of an import, a part at a time."""
+    if isinstance(data, str):
+        yield data.encode()
+    elif isinstance(data, (bytes, bytearray)):
+        yield bytes(data)
+    elif isinstance(data, Path):
+        with data.open("rb") as file:
+            while chunk := file.read(_CHUNK):
+                yield chunk
+    elif hasattr(data, "read"):
+        while chunk := data.read(_CHUNK):
+            yield chunk if isinstance(chunk, bytes) else chunk.encode()
+    else:
+        lines = bytearray()
+        for record in data:
+            lines += to_json(record).encode() + b"\n"
+            if len(lines) >= _CHUNK:
+                yield bytes(lines)
+                lines.clear()
+        yield bytes(lines)

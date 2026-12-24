@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.11.32"
+  # the server the tests run against, and its archive's hash from the release's SHA256SUMS
+  SLONBASE_VERSION: "2.8.3"
+  SLONBASE_SHA256: "70dfda71b6a1a0a31b7a7b3dbcd0afc95ae716e615039b991e94bc8ef0a0af4d"
+
+jobs:
+  unit:
+    name: unit (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv sync --locked
+      - run: uv run --locked pytest
+      - run: uv run --locked mypy
+      - name: The oldest httpx it allows
+        run: uv run --locked --with "httpx==0.27.0" pytest
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked python scripts/generate_sync.py --check
+      - name: The package can be built and installed
+        run: |
+          uv build
+          uv run --isolated --no-project --with dist/*.whl python -c "import slonbase; print(slonbase.__version__)"
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+      TEST_VECTOR: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: pipx install "uv==$UV_VERSION"
+      - name: Get slonbase
+        run: |
+          mkdir -p "$RUNNER_TEMP/slonbase" && cd "$RUNNER_TEMP/slonbase"
+          archive="slonbase-${SLONBASE_VERSION}-linux-amd64.tar.gz"
+          curl --retry 5 --retry-all-errors -fsSLO "https://github.com/ayeshrodz/slonbase/releases/download/v${SLONBASE_VERSION}/${archive}"
+          echo "${SLONBASE_SHA256}  ${archive}" | sha256sum -c -
+          tar xzf "$archive"
+          echo "SLONBASE_BIN=$PWD/slonbase" >> "$GITHUB_ENV"
+      - run: uv run --locked scripts/test_server.sh

@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "slonbase"
+dynamic = ["version"]
+description = "The Python client for slonbase, the open-source backend platform on PostgreSQL"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Ayesh Rodrigo" }]
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.27,<1"]
+keywords = ["slonbase", "backend", "postgresql", "client", "sdk"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: AsyncIO",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Database :: Front-Ends",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://slonbase.com"
+Source = "https://github.com/slonbase/python-sdk"
+Changelog = "https://github.com/slonbase/python-sdk/blob/main/CHANGELOG.md"
+Issues = "https://github.com/slonbase/python-sdk/issues"
+
+[dependency-groups]
+dev = ["mypy>=1.13", "pytest>=8", "ruff>=0.8"]
+
+[tool.hatch.version]
+path = "src/slonbase/_version.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "scripts", "CHANGELOG.md"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/slonbase/_sync/*" = ["I"]
+
+[tool.ruff.format]
+exclude = ["src/slonbase/_sync"]
+
+[tool.mypy]
+strict = true
+files = ["src", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+addopts = "--import-mode=importlib"

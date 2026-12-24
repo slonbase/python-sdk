@@ -1,0 +1,5 @@
+slonbase Python SDK
+Copyright 2026 Ayesh Rodrigo
+
+The names of many methods follow the PocketBase SDKs, so that apps written for them are easy to
+move over. This is a separate implementation. slonbase isn't affiliated with PocketBase.
