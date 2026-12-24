@@ -33,6 +33,7 @@ class SlonbaseError(Exception):
         """The server's JSON answer (``{"status", "message", "data"}``), or ``{}``."""
         said = self.response.get("message")
         self.message: str = (said if isinstance(said, str) else "") or message or "The request failed."
+        self._retry_after = ""
         super().__init__(self.message)
 
     def __str__(self) -> str:
@@ -61,4 +62,5 @@ def _restore(message: str, status: int, url: str, response: dict[str, Any]) -> S
 
 
 def not_found(url: str) -> SlonbaseError:
-    return SlonbaseError("The requested resource wasn't found.", status=404, url=url)
+    message = "The requested resource wasn't found."
+    return SlonbaseError(status=404, url=url, response={"status": 404, "message": message, "data": {}})

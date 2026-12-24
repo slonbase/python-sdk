@@ -58,6 +58,8 @@ class ListResult(Generic[T]):
     total_items: int
     """How many there are on all pages, or -1 when the total wasn't counted."""
     total_pages: int
+    cursor: str | None = None
+    """What to ask the next page with, when the list was asked for by cursor: empty after the last."""
 
 
 @dataclass
@@ -138,6 +140,7 @@ def to_list(data: Mapping[str, Any], convert: Any = to_record) -> ListResult[Any
         per_page=data["perPage"],
         total_items=data.get("totalItems", -1),
         total_pages=data.get("totalPages", -1),
+        cursor=data.get("cursor"),
     )
 
 

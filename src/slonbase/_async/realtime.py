@@ -3,6 +3,8 @@ from __future__ import annotations
 import inspect  # async only
 import logging
 import random
+import re
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from types import TracebackType
@@ -47,6 +49,8 @@ class AsyncSubscription(Generic[T]):
         self._chunks: AsyncIterator[bytes] | None = None
         self._reading = False
         self._closed = False
+        # (the id the server knows the connection by: one that comes back has another)
+        self._client_id = ""
 
     async def __aenter__(self) -> AsyncSubscription[T]:
         if self._response is None:
@@ -96,6 +100,17 @@ class AsyncSubscription(Generic[T]):
         await self._disconnect()
         raise StopAsyncIteration
 
+    async def _wait_for(self, matches: Callable[[T], bool], ends: float) -> T:
+        """The first event that matches, on this very connection, until a time of the monotonic
+        clock. (It is looked at whenever something comes, which is every half a minute at least.)"""
+        while True:
+            while self._pending:
+                if matches(event := self._pending.popleft()):
+                    return event
+            if time.monotonic() > ends:
+                raise SlonbaseError("Nobody finished signing in within the time there was.")
+            await self._take()
+
     async def _take(self) -> list[tuple[str, str]]:
         """Reads what comes next, and keeps the events of the topics."""
         assert self._chunks is not None
@@ -119,7 +134,10 @@ class AsyncSubscription(Generic[T]):
 
     async def _connect(self) -> None:
         response = await self._client._request(
-            "GET", "/api/realtime", headers={"Accept": "text/event-stream", "Cache-Control": "no-store"}, stream=SILENCE
+            "GET",
+            "/api/realtime",
+            headers={"Accept": "text/event-stream", "Cache-Control": "no-store"},
+            silence=SILENCE,
         )
         self._parser = EventParser()
         self._response = response
@@ -128,7 +146,8 @@ class AsyncSubscription(Generic[T]):
             first = None
             while first is None:
                 first = next((data for name, data in await self._take() if name == CONNECT), None)
-            body = {"clientId": (parse_data(first) or {}).get("clientId"), "subscriptions": list(self._topics)}
+            self._client_id = str((parse_data(first) or {}).get("clientId") or "")
+            body = {"clientId": self._client_id, "subscriptions": list(self._topics)}
             await self._client._request("POST", "/api/realtime", body=body)
         except BaseException:
             await self._disconnect()
@@ -179,6 +198,8 @@ class AsyncTopic:
     """One realtime topic of your own (``custom/<name>`` for the server)."""
 
     def __init__(self, client: AsyncSlonbase, name: str) -> None:
+        if not re.fullmatch(r"[\w.:-]{1,100}", name, re.ASCII):
+            raise ValueError("A topic's name is up to 100 letters, digits, `_`, `.`, `:` or `-`.")
         self._client = client
         self.name = name
 

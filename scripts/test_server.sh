@@ -19,6 +19,8 @@ if psql -q "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector" > /dev/nul
 flags=(--config "$work/slonbase.toml" --storage-path "$work/storage" --backups-path "$work/backups" --hooks-dir "$work/hooks")
 "$SLONBASE_BIN" "${flags[@]}" setup --database-url "$DATABASE_URL" --email "$TEST_EMAIL" --password "$TEST_PASSWORD" > "$work/setup.log" 2>&1 ||
   { cat "$work/setup.log" >&2; exit 1; }
+# (the OAuth2 test's provider is on this machine, which 2.8.3 and later refuse unless it is listed)
+sed -i 's/^\[server\]$/&\noauth2_allow_hosts = ["127.0.0.1", "localhost"]/' "$work/slonbase.toml"
 "$SLONBASE_BIN" "${flags[@]}" --bind "127.0.0.1:$port" --sql-console serve > "$work/server.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true; wait $server 2>/dev/null || true' EXIT

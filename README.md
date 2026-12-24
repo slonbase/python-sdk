@@ -44,6 +44,8 @@ posts = sb.collection("posts")
 
 posts.get_list(1, 20, sort="-created")  # .items, .page, .per_page, .total_items, .total_pages
 posts.get_full_list()  # a list of every record
+for post in posts.iterate():  # or one after another, for very many (`async for` with asyncio)
+    ...
 posts.get_first_list_item('slug = "hello"')
 posts.get_one("RECORD_ID", expand="author")
 
@@ -70,6 +72,7 @@ record = posts.create({"title": "Hello", "cover": Path("cover.png")})
 posts.update(record.id, {"cover": FileUpload("made.txt", b"some bytes")})
 
 content = sb.files.download(record, record.cover)
+sb.files.save(record, record.cover, "copy.png")  # a part at a time, for large ones
 address = sb.files.get_url(record, record.cover, thumb="100x100")
 ```
 
@@ -163,6 +166,8 @@ users.auth_with_password("ann@example.com", "secret")
 otp_id = users.request_otp("ann@example.com")
 users.auth_with_otp(otp_id, "123456")
 
+users.auth_with_oauth2("google")  # opens the browser, for desktop and command line apps
+
 sb.auth_store.record  # who is signed in
 sb.auth_store.clear()  # sign out
 users.revoke_tokens(sb.auth_store.record.id)  # or on every device
@@ -192,6 +197,29 @@ except SlonbaseError as error:
     error.field_errors  # {"title": FieldError(code="validation_required", message="Cannot be blank.")}
 ```
 
+## Managing a server
+
+`sb.admin` has what superusers manage. The client must be signed in as one or use an API key, whose
+role says what it may do.
+
+```python
+# an email template, sent in the background; a repeated key sends nothing the second time
+sb.admin.templates.send("TEMPLATE_ID", "ann@example.com", {"name": "Ann"}, idempotency_key="welcome-ann")
+
+sb.admin.team.add_member("ann@example.com", "a-password", "viewer")
+key = sb.admin.team.create_key("CI", role="developer", expires_days=90)["key"]
+
+sb.admin.projects.create("shop", "owner@example.com", "a-password")
+sb.admin.automations.run("AUTOMATION_ID")
+sb.admin.jobs.get_runs(job="AUTOMATION_ID", limit=10)["items"]
+sb.admin.system.get_status()["version"]
+```
+
+There are also `sb.admin.branding` and `sb.admin.extensions`. `projects.delete(name)` deletes a
+project **with its database**; the server makes a backup first unless you pass `backup=False`.
+Collections, settings, logs, backups, scheduled jobs and the SQL console are on the client itself:
+`sb.collections`, `sb.settings`, and so on. `slonbase.types` describes the answers for type checkers.
+
 ## Options, and any other endpoint
 
 ```python
@@ -199,7 +227,15 @@ sb = Slonbase(url, timeout=10, lang="fr", headers={"X-App": "importer"})
 sb.with_options(timeout=300).collection("reports").create({"year": 2030})
 
 sb.send("/my/route", method="POST", body={"year": 2030}, query={"draft": True})
+sb.request("/my/report.csv").text  # for an answer that isn't JSON
 ```
+
+A read is tried up to two times again when the network fails or the server is busy (status 429,
+502, 503 or 504), after the time the server asks for or a short one. Writes are never sent twice.
+`retries=0` turns it off.
+
+Quote a value that you put in a path yourself, with `urllib.parse.quote(name, safe="")`. A path with
+a `.` or `..` between its slashes is refused, since it would lead elsewhere.
 
 For a proxy or your own certificates, give it an `http_client` of [httpx](https://www.python-httpx.org).
 

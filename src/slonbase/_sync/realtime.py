@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import random
+import re
+import time
 from collections import deque
 from collections.abc import Iterator, Callable, Mapping
 from types import TracebackType
@@ -47,6 +49,8 @@ class Subscription(Generic[T]):
         self._chunks: Iterator[bytes] | None = None
         self._reading = False
         self._closed = False
+        # (the id the server knows the connection by: one that comes back has another)
+        self._client_id = ""
 
     def __enter__(self) -> Subscription[T]:
         if self._response is None:
@@ -96,6 +100,17 @@ class Subscription(Generic[T]):
         self._disconnect()
         raise StopIteration
 
+    def _wait_for(self, matches: Callable[[T], bool], ends: float) -> T:
+        """The first event that matches, on this very connection, until a time of the monotonic
+        clock. (It is looked at whenever something comes, which is every half a minute at least.)"""
+        while True:
+            while self._pending:
+                if matches(event := self._pending.popleft()):
+                    return event
+            if time.monotonic() > ends:
+                raise SlonbaseError("Nobody finished signing in within the time there was.")
+            self._take()
+
     def _take(self) -> list[tuple[str, str]]:
         """Reads what comes next, and keeps the events of the topics."""
         assert self._chunks is not None
@@ -119,7 +134,10 @@ class Subscription(Generic[T]):
 
     def _connect(self) -> None:
         response = self._client._request(
-            "GET", "/api/realtime", headers={"Accept": "text/event-stream", "Cache-Control": "no-store"}, stream=SILENCE
+            "GET",
+            "/api/realtime",
+            headers={"Accept": "text/event-stream", "Cache-Control": "no-store"},
+            silence=SILENCE,
         )
         self._parser = EventParser()
         self._response = response
@@ -128,7 +146,8 @@ class Subscription(Generic[T]):
             first = None
             while first is None:
                 first = next((data for name, data in self._take() if name == CONNECT), None)
-            body = {"clientId": (parse_data(first) or {}).get("clientId"), "subscriptions": list(self._topics)}
+            self._client_id = str((parse_data(first) or {}).get("clientId") or "")
+            body = {"clientId": self._client_id, "subscriptions": list(self._topics)}
             self._client._request("POST", "/api/realtime", body=body)
         except BaseException:
             self._disconnect()
@@ -177,6 +196,8 @@ class Topic:
     """One realtime topic of your own (``custom/<name>`` for the server)."""
 
     def __init__(self, client: Slonbase, name: str) -> None:
+        if not re.fullmatch(r"[\w.:-]{1,100}", name, re.ASCII):
+            raise ValueError("A topic's name is up to 100 letters, digits, `_`, `.`, `:` or `-`.")
         self._client = client
         self.name = name
 

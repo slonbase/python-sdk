@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import inspect  # async only
+import time
+import webbrowser
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .._auth_store import AuthStore, token_payload
 from .._encode import Texts, joined, make_filter, number, segment, to_json
-from .._errors import not_found
+from .._errors import SlonbaseError, not_found
 from .._models import (
     AggregateResult,
     AuthResult,
@@ -19,7 +23,7 @@ from .._models import (
     to_list,
     to_record,
 )
-from .._sse import topic_key
+from .._sse import OAUTH2, topic_key
 from .realtime import AsyncSubscription
 
 if TYPE_CHECKING:
@@ -51,6 +55,7 @@ class AsyncRecordService:
         expand: Texts | None = None,
         fields: Texts | None = None,
         skip_total: bool = False,
+        cursor: str | None = None,
     ) -> ListResult[Record]:
         """One page of the records.
 
@@ -59,6 +64,8 @@ class AsyncRecordService:
         :param expand: Relations to include.
         :param fields: Fields to return, in place of all.
         :param skip_total: Doesn't count the total, which makes large lists faster.
+        :param cursor: Asks for pages by position: an empty text for the first one, then each
+            result's ``cursor``. ``page`` is then ignored. Needs slonbase 2.8.
         """
         query = {
             "page": page,
@@ -68,6 +75,7 @@ class AsyncRecordService:
             "expand": joined(expand),
             "fields": joined(fields),
             "skipTotal": True if skip_total else None,
+            "cursor": cursor,
         }
         return to_list(await self._client.send(self._path, query=query))
 
@@ -80,19 +88,52 @@ class AsyncRecordService:
         expand: Texts | None = None,
         fields: Texts | None = None,
     ) -> list[Record]:
-        """Every record, asked for ``batch`` at a time."""
+        """Every record, asked for ``batch`` at a time. For very many, see :meth:`iterate`."""
+        pages = self._pages(batch, filter=filter, sort=sort, expand=expand, fields=fields)
+        return [record async for page in pages for record in page]
+
+    async def iterate(
+        self,
+        *,
+        batch: int = 500,
+        filter: str | None = None,
+        sort: Texts | None = None,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> AsyncIterator[Record]:
+        """Every record, one after another, without holding them all in memory::
+
+        async for post in sb.collection("posts").iterate(sort="created"):
+            print(post.id)
+        """
+        async for page in self._pages(batch, filter=filter, sort=sort, expand=expand, fields=fields):
+            for record in page:
+                yield record
+
+    async def _pages(self, batch: int, **options: Any) -> AsyncIterator[list[Record]]:
+        """Where the server can, each page starts after the last record of the one before, so that
+        records added or removed meanwhile make it neither skip nor repeat any."""
         if batch < 1:
             raise ValueError("`batch` must be more than 0.")
-        items: list[Record] = []
+        cursor: str | None = ""
         page = 1
         while True:
-            result = await self.get_list(
-                page, batch, filter=filter, sort=sort, expand=expand, fields=fields, skip_total=True
-            )
-            items += result.items
+            try:
+                result = await self.get_list(page, batch, skip_total=True, cursor=cursor, **options)
+            except SlonbaseError as error:
+                # (some orders have no cursor, such as `@random`; what else is wrong fails again)
+                if cursor != "" or error.status != 400:
+                    raise
+                cursor = None
+                result = await self.get_list(page, batch, skip_total=True, **options)
+            yield result.items
+            # (there is none from an older server)
+            cursor = None if cursor is None else result.cursor
+            if cursor == "":
+                return
             # (the server may give fewer at a time than asked for)
-            if not result.items or len(result.items) < result.per_page:
-                return items
+            if cursor is None and (not result.items or len(result.items) < result.per_page):
+                return
             page += 1
 
     async def get_first_list_item(
@@ -373,6 +414,57 @@ class AsyncRecordService:
         if create_data:
             body["createData"] = create_data
         return await self._sign_in("auth-with-oauth2", body, mfa_id, expand, fields)
+
+    async def auth_with_oauth2(
+        self,
+        provider: str,
+        open_url: Callable[[str], object] = webbrowser.open,
+        *,
+        scopes: Iterable[str] = (),
+        create_data: Mapping[str, Any] | None = None,
+        timeout: float = 300,
+        expand: Texts | None = None,
+        fields: Texts | None = None,
+    ) -> AuthResult:
+        """Signs in with an OAuth2 provider in the browser of whoever runs the program, for desktop
+        and command line apps. The provider's app needs ``https://YOUR-SERVER/api/oauth2-redirect``
+        as its redirect address. A web app sends its visitors to the provider itself, and uses
+        :meth:`auth_with_oauth2_code`.
+
+        :param open_url: Shows the provider's page, by default in the web browser.
+        :param scopes: Scopes to ask for in place of the provider's usual ones.
+        :param create_data: Fields of the record, if this sign-in creates one.
+        :param timeout: How many seconds to wait for the person, give or take half a minute.
+        """
+        methods = await self.list_auth_methods()
+        found = next((p for p in methods["oauth2"]["providers"] if p["name"] == provider), None)
+        if found is None:
+            raise ValueError(f"The provider {provider!r} isn't set up for this collection.")
+        redirect_url = self._client.build_url("/api/oauth2-redirect")
+        ends = time.monotonic() + timeout
+        answers = AsyncSubscription(self._client, {OAUTH2: OAUTH2}, lambda _, data: data, None)
+        async with answers:
+            # (the provider hands the state on to the server, which sends the code to this connection)
+            state = answers._client_id
+            address = urlsplit(found["authURL"] + quote(redirect_url, safe=""))
+            query = {**dict(parse_qsl(address.query, keep_blank_values=True)), "state": state}
+            if scopes:
+                query["scope"] = " ".join(scopes)
+            opened = open_url(urlunsplit(address._replace(query=urlencode(query, quote_via=quote))))
+            if inspect.isawaitable(opened):  # async only
+                await opened  # async only
+            answer = await answers._wait_for(lambda data: data.get("state") == state, ends)
+        if answer.get("error") or not answer.get("code"):
+            raise SlonbaseError(f"The provider didn't sign you in: {answer.get('error') or 'it gave no code'}.")
+        return await self.auth_with_oauth2_code(
+            provider,
+            answer["code"],
+            found["codeVerifier"],
+            redirect_url,
+            create_data=create_data,
+            expand=expand,
+            fields=fields,
+        )
 
     async def auth_refresh(self, *, expand: Texts | None = None, fields: Texts | None = None) -> AuthResult:
         """Trades the token for a new one, with the record as it is now."""

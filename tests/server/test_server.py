@@ -1,12 +1,17 @@
 """The client against a real server."""
 
 import asyncio
+import json
 import os
 import re
+import threading
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from urllib.parse import parse_qs, urlencode
+from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+import httpx
 import pytest
 
 from slonbase import AsyncSlonbase, FileUpload, Slonbase, SlonbaseError
@@ -246,13 +251,154 @@ def test_the_installation(root, make):
     assert isinstance(root.crons.get_full_list(), list)
     assert root.logs.get_list(1, 1).page == 1
     assert isinstance(root.logs.get_stats(), list)
+    assert root.sql.get_status()["enabled"]
+    result = root.sql.run("SELECT generate_series(1, 5)", max_rows=2)
+    assert (len(result["rows"]), result["truncated"]) == (2, True)
+    assert "auth" in root.collections.get_scaffolds()
+    assert "oidc" in [p["name"] for p in root.collections.get_oauth2_providers()]
+    assert name in [c["name"] for c in root.collections.get_full_list()]
+    assert all(isinstance(n, int) for n in root.collections.get_counts()["counts"].values())
+    assert "timescaledb" in root.collections.get_time_series()
+    assert root.collections.dry_run_view(f"SELECT id, title FROM {name}") is not None
+    assert root.settings.preview_mail({"subject": "Hello", "body": "<p>There</p>"})["subject"] == "Hello"
+    assert root.settings.explain_rate_limits("GET", "/api/health")["enabled"] is False
 
 
-def test_backups(root):
+def test_going_through_records_that_change(root, make):
+    feed = root.collection(make("feed", [{"name": "n", "type": "number"}]))
+    feed.import_records([{"n": n} for n in range(25)])
+    seen = []
+    for record in feed.iterate(batch=5, sort="n", fields="id,n"):
+        # (with numbered pages, each of these would hide a record that was not read yet)
+        if record.n % 5 == 0:
+            feed.delete(record.id)
+        seen.append(record.n)
+    assert seen == list(range(25))
+    assert len(feed.get_full_list(batch=7)) == 20
+    assert len(feed.get_full_list(batch=7, sort="@random")) == 20
+    page = feed.get_list(1, 15, cursor="", sort="n")
+    assert feed.get_list(1, 15, cursor=page.cursor, sort="n").cursor == ""
+
+
+def test_an_id_of_dots_changes_nothing(root, sb, make):
+    name = make("dots", [TEXT])
+    root.collection(name).create({"title": "a"})
+    for id in ("..", "."):
+        for call in (
+            lambda id=id: root.collection(name).update(id, {"listRule": None}),
+            lambda id=id: root.collection(name).delete(id),
+        ):
+            with pytest.raises(SlonbaseError) as error:
+                call()
+            assert error.value.status == 404
+    assert sb.collection(name).get_list().total_items == 1
+
+
+def test_the_admin_services(root, sb, tmp_path):
+    admin = root.admin
+    assert admin.team.get_me()["role"] == "owner"
+    member = admin.team.add_member("ann@example.com", PASSWORD, "viewer")
+    sb.collection("_superusers").auth_with_password("ann@example.com", PASSWORD)
+    assert sb.admin.team.get_me()["role"] == "viewer"
+    admin.team.set_role(member["id"], "developer")
+    assert sb.admin.team.get_me()["role"] == "developer"
+    admin.team.remove_member(member["id"])
+    assert member["id"] not in [m["id"] for m in admin.team.get_all()["members"]]
+
+    key = admin.team.create_key("ci", role="viewer", expires_days=1, allowed_ips=["127.0.0.0/8"])
+    assert key["expires"] and key["allowedIPs"] == ["127.0.0.0/8"]
+    reader = Slonbase(root.base_url, token=key["key"])
+    assert reader.admin.team.get_me()["role"] == "viewer"
+    admin.team.delete_key(key["id"])
+    with pytest.raises(SlonbaseError):
+        reader.admin.team.get_me()
+
+    template = admin.templates.create({"name": "welcome", "subject": "Hi {{ name }}", "body": "<p>{{ name }}</p>"})
+    assert admin.templates.update(template["id"], {"description": "x"})["description"] == "x"
+    assert admin.templates.preview("Hi {{ name }}", "<p>x</p>", {"name": "Ann"})["subject"] == "Hi Ann"
+    assert template["id"] in [t["id"] for t in admin.templates.get_full_list()]
+    admin.templates.delete(template["id"])
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\0" * 20
+    asset = admin.branding.upload(FileUpload("logo.png", png))
+    assert admin.branding.rename(asset["id"], "Logo")["name"] == "Logo"
+    assert httpx.get(admin.branding.get_url(asset["id"])).content == png
+    admin.branding.delete(asset["id"])
+
+    assert "items" in admin.jobs.get_runs(limit=5)
+    assert isinstance(admin.automations.get_full_list(), list)
+    assert isinstance(admin.extensions.get_all(), dict)
+    assert isinstance(admin.extensions.get_settings(), list)
+    assert re.match(r"\d+\.\d+", admin.system.get_status()["version"])
+    assert isinstance(admin.system.get_warnings(), list)
+    assert isinstance(admin.system.get_storage(), dict)
+    assert isinstance(admin.system.clear_thumbs(), dict)
+
+
+class Provider(WSGIRequestHandler):
+    """An OpenID provider that says yes to everyone."""
+
+    def log_message(self, *_):
+        pass
+
+
+def provide(environ, start):
+    def answer(body):
+        start("200 OK", [("Content-Type", "application/json")])
+        return [json.dumps(body).encode()]
+
+    if environ["PATH_INFO"] == "/token":
+        return answer({"access_token": "t", "token_type": "Bearer"})
+    if environ["PATH_INFO"] == "/user":
+        return answer({"sub": "42", "email": "ann@example.com", "email_verified": True, "name": "Ann"})
+    query = parse_qs(environ["QUERY_STRING"])
+    back = {"code": "a-code", "state": query["state"][0]}
+    if "no" in query.get("scope", []):
+        back = {"error": "access_denied", "state": query["state"][0]}
+    start("302 Found", [("Location", f"{query['redirect_uri'][0]}?{urlencode(back)}")])
+    return []
+
+
+def test_signing_in_with_oauth2(root, sb, make):
+    with make_server("127.0.0.1", 0, provide, handler_class=Provider) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        at = f"http://127.0.0.1:{server.server_port}"
+        urls = {"authURL": f"{at}/auth", "tokenURL": f"{at}/token", "userInfoURL": f"{at}/user"}
+        provider = {"name": "oidc", "clientId": "id", "clientSecret": "secret", **urls}
+        name = make("people", [TEXT], type="auth", oauth2={"enabled": True, "providers": [provider]})
+        people = sb.collection(name)
+
+        def browser(url):
+            httpx.get(url, follow_redirects=True)
+
+        result = people.auth_with_oauth2("oidc", browser, create_data={"title": "new"})
+        assert (result.meta["email"], result.record.title) == ("ann@example.com", "new")
+        assert sb.auth_store.record.id == result.record.id
+
+        async def run():
+            async def show(url):
+                async with httpx.AsyncClient(follow_redirects=True) as http:
+                    await http.get(url)
+
+            async with AsyncSlonbase(root.base_url) as other:
+                await other.collection(name).auth_with_oauth2("oidc", show)
+                return other.auth_store.record.id
+
+        assert asyncio.run(run()) == result.record.id
+        with pytest.raises(SlonbaseError, match="access_denied"):
+            people.auth_with_oauth2("oidc", browser, scopes=["no"])
+        with pytest.raises(ValueError, match="nope"):
+            people.auth_with_oauth2("nope", browser)
+        server.shutdown()
+
+
+def test_backups(root, sb, tmp_path):
     root.backups.create("test.zip")
     (backup,) = [b for b in root.backups.get_full_list() if b["key"] == "test.zip"]
     url = root.backups.get_download_url(root.files.get_token(), backup["key"])
     assert re.search(r"/api/backups/test\.zip\?token=.+", url)
+    root.backups.save("test.zip", tmp_path / "test.zip")
+    assert (tmp_path / "test.zip").read_bytes()[:2] == b"PK"
     root.backups.delete("test.zip")
     assert "test.zip" not in [b["key"] for b in root.backups.get_full_list()]
 

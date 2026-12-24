@@ -16,6 +16,8 @@ from ._errors import SlonbaseError
 
 CONNECT = "PB_CONNECT"
 """The first event of a stream, which has the ``clientId``."""
+OAUTH2 = "@oauth2"
+"""The topic on which the server hands over the code of an OAuth2 sign-in."""
 SILENCE = 90.0
 """The server writes something at least every 30 seconds: silence for longer is a dead line."""
 FIRST_RETRY = 0.25

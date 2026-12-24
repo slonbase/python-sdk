@@ -49,7 +49,7 @@ line-length = 120
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/slonbase/_sync/*" = ["I", "F841"]
+"src/slonbase/_sync/*" = ["I", "F841", "UP028"]
 
 [tool.ruff.format]
 exclude = ["src/slonbase/_sync/*"]

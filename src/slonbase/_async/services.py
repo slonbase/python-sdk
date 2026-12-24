@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, cast
 
 from .._encode import Texts, joined, query_string, segment
 from .._errors import not_found
 from .._models import FileUpload, ListResult, to_list
+from ..types import Mail
 
 if TYPE_CHECKING:
     from .client import AsyncSlonbase
@@ -56,6 +57,21 @@ class AsyncFileService(AsyncService):
         response = await self._client._request("GET", path, query={"thumb": thumb, "token": token})
         return response.content
 
+    async def save(
+        self,
+        record: Mapping[str, Any],
+        filename: str,
+        path: str | Path,
+        *,
+        thumb: str | None = None,
+        token: str | None = None,
+    ) -> None:
+        """Writes a record's file to ``path``, a part at a time, so that it can be of any size."""
+        if not filename:
+            raise not_found("")
+        address = f"/api/files/{segment(record['collectionId'])}/{segment(record['id'])}/{segment(filename)}"
+        await self._client._save(address, path, {"thumb": thumb, "token": token})
+
 
 class AsyncCollectionService(AsyncService):
     """The collections themselves: their fields, rules and indexes."""
@@ -97,6 +113,27 @@ class AsyncCollectionService(AsyncService):
         """Deletes a collection, with its records."""
         await self._client.send(f"/api/collections/{segment(id_or_name)}", method="DELETE")
 
+    async def get_scaffolds(self) -> dict[str, Any]:
+        """What a new collection of each type starts with."""
+        return _dict(await self._client.send("/api/collections/meta/scaffolds"))
+
+    async def get_oauth2_providers(self) -> list[dict[str, Any]]:
+        """The OAuth2 providers that can be set up."""
+        return list(await self._client.send("/api/collections/meta/oauth2-providers"))
+
+    async def get_counts(self) -> dict[str, Any]:
+        """How many records each collection has: ``counts``, by its id, and in ``estimated`` the ids of
+        those that weren't counted one by one."""
+        return _dict(await self._client.send("/api/collections/meta/counts"))
+
+    async def get_time_series(self) -> dict[str, Any]:
+        """What TimescaleDB does for time series; its ``timescaledb`` is ``None`` without it."""
+        return _dict(await self._client.send("/api/collections/meta/time-series"))
+
+    async def dry_run_view(self, query: str) -> Any:
+        """The first rows of a view's query, without saving it."""
+        return await self._client.send("/api/collections/meta/dry-run-view", method="POST", body={"query": query})
+
     async def truncate(self, id_or_name: str) -> None:
         """Deletes every record of a collection."""
         await self._client._request("DELETE", f"/api/collections/{segment(id_or_name)}/truncate", slow=True)
@@ -125,6 +162,32 @@ class AsyncSettingsService(AsyncService):
     async def test_email(self, collection: str, to_email: str, template: str) -> None:
         body = {"email": to_email, "template": template, "collection": collection}
         await self._client.send("/api/settings/test/email", method="POST", body=body)
+
+    async def generate_apple_client_secret(
+        self, client_id: str, team_id: str, key_id: str, private_key: str, duration: int
+    ) -> str:
+        """The client secret for signing in with Apple, which lasts ``duration`` seconds."""
+        body = {
+            "clientId": client_id,
+            "teamId": team_id,
+            "keyId": key_id,
+            "privateKey": private_key,
+            "duration": duration,
+        }
+        path = "/api/settings/apple/generate-client-secret"
+        secret: str = (await self._client.send(path, method="POST", body=body))["secret"]
+        return secret
+
+    async def preview_mail(self, body: Mapping[str, Any]) -> Mail:
+        """An email as it would be sent, with sample values: a ``template`` of an auth ``collection``,
+        or your own ``subject``, ``body`` and ``layout``."""
+        return cast(Mail, await self._client.send("/api/settings/mail/preview", method="POST", body=body))
+
+    async def explain_rate_limits(self, method: str, path: str, audience: str = "") -> dict[str, Any]:
+        """Which rate limits a request counts against: ``rules``. The ``audience`` is ``@auth`` for
+        someone signed in."""
+        body = {"method": method, "path": path, "audience": audience}
+        return _dict(await self._client.send("/api/settings/rate-limits/explain", method="POST", body=body))
 
 
 class AsyncLogService(AsyncService):
@@ -162,9 +225,18 @@ class AsyncBackupService(AsyncService):
     async def delete(self, key: str) -> None:
         await self._client.send(f"/api/backups/{segment(key)}", method="DELETE")
 
-    async def restore(self, key: str) -> None:
-        """REPLACES the installation's data with the backup's, and restarts it."""
-        await self._client._request("POST", f"/api/backups/{segment(key)}/restore", slow=True)
+    async def restore(self, key: str, *, identity: str | None = None) -> None:
+        """REPLACES the installation's data with the backup's, and restarts it.
+
+        :param identity: The text of the identity file, for a backup encrypted for an offline key.
+        """
+        body = {"identity": identity} if identity else None
+        await self._client._request("POST", f"/api/backups/{segment(key)}/restore", body=body, slow=True)
+
+    async def save(self, key: str, path: str | Path) -> None:
+        """Writes a backup to ``path``, for an owner who is signed in. Only you can read a new file."""
+        token = await self._client.files.get_token()
+        await self._client._save(f"/api/backups/{segment(key)}", path, {"token": token}, 0o600)
 
     def get_download_url(self, token: str, key: str) -> str:
         """The address to download a backup from, with an owner's file token."""
@@ -183,9 +255,15 @@ class AsyncCronService(AsyncService):
 class AsyncSQLService(AsyncService):
     """The SQL console, where it is turned on. For owners."""
 
-    async def run(self, query: str) -> dict[str, Any]:
-        response = await self._client._request("POST", "/api/sql", body={"query": query}, slow=True)
+    async def run(self, query: str, *, max_rows: int | None = None) -> dict[str, Any]:
+        """Runs a statement, and returns ``max_rows`` of its rows at most."""
+        body = {"query": query} if max_rows is None else {"query": query, "maxRows": max_rows}
+        response = await self._client._request("POST", "/api/sql", body=body, slow=True)
         return _dict(response.json())
+
+    async def get_status(self) -> dict[str, Any]:
+        """Whether the console is on (``enabled``), whether it may write (``writes``), and its limits."""
+        return _dict(await self._client.send("/api/sql"))
 
 
 class AsyncHealthService(AsyncService):

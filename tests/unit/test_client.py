@@ -1,12 +1,18 @@
 import base64
+import contextlib
 import io
 import itertools
 import json
+import os
 import pickle
+import re
 import socket
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
+from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import httpx
 import pytest
@@ -386,3 +392,276 @@ def test_file_addresses():
         sb.files.get_url(record, "a b.png", thumb="1x1", download=True)
         == "https://app.test/p/blog/api/files/c/r%2F1/a%20b.png?thumb=1x1&download=1"
     )
+
+
+# --- addresses, retries and pages ----------------------------------------------------------------
+
+
+def test_an_id_cannot_lead_to_another_address():
+    sb, requests = mocked({})
+    posts = sb.collection("posts")
+    record = {"id": "..", "collectionId": "c"}
+    for id in ("..", ".", ""):
+        for call in (
+            lambda id=id: posts.get_one(id),
+            lambda id=id: posts.update(id, {"listRule": ""}),
+            lambda id=id: posts.delete(id),
+            lambda id=id: posts.revoke_tokens(id),
+            lambda id=id: posts.impersonate(id),
+            lambda id=id: sb.collections.delete(id),
+            lambda id=id: sb.collections.truncate(id),
+            lambda id=id: sb.backups.restore(id),
+            lambda id=id: sb.admin.projects.delete(id),
+            lambda id=id: sb.create_batch().collection("posts").delete(id),
+            lambda: sb.files.get_url(record, "a.png"),
+        ):
+            with pytest.raises(SlonbaseError) as error:
+                call()
+            assert error.value.status == 404
+    with pytest.raises(SlonbaseError):
+        sb.collection("..")
+    for path in ("/my/../x", "/my/%2e%2E/x", "/my/./x", "..", "/a/..\\b", "/a/.\t./b", "/a/..?x=1", "/a/.. "):
+        with pytest.raises(SlonbaseError) as error:
+            sb.send(path)
+        assert error.value.status == 404, path
+    assert requests == []
+    for path in ("/a/...", "/a/..b", "/a?x=/../", "/a/.well-known"):
+        sb.send(path)
+    posts.get_one("%2e%2e")
+    assert requests[-1].url.raw_path.endswith(b"/records/%252e%252e")
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    waited = []
+    monkeypatch.setattr("slonbase._sync.client.sleep", waited.append)
+    return waited
+
+
+def test_reads_are_tried_again_and_writes_never(waits):
+    def failing(failure):
+        answers = iter([failure, httpx.Response(200, json={"ok": True})])
+
+        def answer(_):
+            result = next(answers)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return mocked(answer)
+
+    for failure in (*(httpx.Response(status) for status in (429, 502, 503, 504)), httpx.ConnectError("down")):
+        sb, requests = failing(failure)
+        assert sb.send("/x") == {"ok": True}
+        assert len(requests) == 2
+        for method in ("POST", "PATCH", "PUT", "DELETE"):
+            sb, requests = failing(failure)
+            with pytest.raises(SlonbaseError):
+                sb.send("/x", method=method)
+            assert len(requests) == 1
+    assert len(waits) == 5
+
+    for failure, count in (
+        (httpx.Response(400), 1),
+        (httpx.Response(500), 1),
+        (httpx.Response(503), 3),
+        (httpx.Response(503, headers={"retry-after": "120"}), 1),
+        (httpx.ReadTimeout("too long"), 1),
+    ):
+        sb, requests = mocked(lambda _, failure=failure: failing_with(failure))
+        with pytest.raises(SlonbaseError):
+            sb.send("/x")
+        assert len(requests) == count, failure
+        with pytest.raises(SlonbaseError):
+            sb.with_options(retries=0).send("/x")
+        assert len(requests) == count + 1
+
+
+def failing_with(result):
+    if isinstance(result, Exception):
+        raise result
+    return httpx.Response(result.status_code, headers=result.headers)
+
+
+def test_the_server_says_how_long_to_wait(waits):
+    later = (datetime.now(timezone.utc) + timedelta(seconds=9)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    for value, least, most in (("5", 5, 10), (later, 7, 18), ("soon", 0.15, 0.3)):
+        waits.clear()
+        sb, _ = mocked(httpx.Response(429, headers={"retry-after": value}))
+        with pytest.raises(SlonbaseError):
+            sb.with_options(retries=1).send("/x")
+        assert len(waits) == 1
+        assert least <= waits[0] <= most
+
+
+def test_lists_by_cursor():
+    pages = {"": (["a", "b"], "c1"), "c1": (["c"], "c2"), "c2": (["d"], "")}
+
+    def answer(request):
+        # (a page may be short before the end)
+        ids, cursor = pages[request.url.params["cursor"]]
+        return {**EMPTY, "perPage": 2, "items": [{"id": id} for id in ids], "cursor": cursor}
+
+    sb, requests = mocked(answer)
+    assert [r.id for r in sb.collection("posts").get_full_list()] == ["a", "b", "c", "d"]
+    requests.clear()
+    records = sb.collection("posts").iterate(batch=2, sort="-created")
+    assert [next(records).id for _ in range(3)] == ["a", "b", "c"]
+    assert len(requests) == 2, "pages are asked for as they are needed"
+    assert sb.collection("posts").get_list(cursor="").cursor == "c1"
+    with pytest.raises(ValueError, match="batch"):
+        next(sb.collection("posts").iterate(batch=0))
+
+    # an order without cursors goes by pages
+    def random(request):
+        if "cursor" in request.url.params:
+            return httpx.Response(400, json={"message": "A cursor can't page a random order."})
+        return {**EMPTY, "perPage": 2, "items": [{"id": "1"}] * (3 - int(request.url.params["page"]))}
+
+    sb, requests = mocked(random)
+    assert len(sb.collection("posts").get_full_list(sort="@random")) == 3
+    assert len(requests) == 3
+
+
+def test_answers_that_are_not_json(tmp_path):
+    record = {"id": "r", "collectionId": "c"}
+    sb, requests = mocked(httpx.Response(200, content=b"a,b"))
+    assert sb.request("/report", query={"year": 2030}).text == "a,b"
+    sb.files.save(record, "a.csv", tmp_path / "a.csv", token="t")
+    assert (tmp_path / "a.csv").read_bytes() == b"a,b"
+    assert requests[-1].url.params["token"] == "t"
+
+    def cut():
+        yield b"a"
+        raise httpx.ReadError("cut")
+
+    sb, _ = mocked(httpx.Response(200, content=cut()))
+    with pytest.raises(SlonbaseError, match="cut"):
+        sb.files.save(record, "a.csv", str(tmp_path / "b.csv"))
+    assert [path.name for path in tmp_path.iterdir()] == ["a.csv"], "half a file isn't left behind"
+
+    # a new file follows the umask, a new backup is private, and a file keeps its mode
+    sb, _ = mocked(lambda _: httpx.Response(200, json={"token": "t"}))
+    for save, name, mode in (
+        (lambda path: sb.files.save(record, "a.csv", path), "a.csv", 0o640),
+        (lambda path: sb.backups.save("b.zip", path), "b.zip", 0o600),
+        (lambda path: sb.backups.save("b.zip", path), "a.csv", 0o640),
+    ):
+        (tmp_path / "a.csv").chmod(0o640)
+        save(tmp_path / name)
+        assert (tmp_path / name).stat().st_mode & 0o777 == mode
+    (tmp_path / "b.zip").unlink()
+
+    # a link stays a link, and what isn't a file isn't replaced by one
+    sb, requests = mocked(httpx.Response(200, content=b"new"))
+    (tmp_path / "link").symlink_to(tmp_path / "a.csv")
+    sb.files.save(record, "a.csv", tmp_path / "link")
+    assert (tmp_path / "link").is_symlink()
+    assert (tmp_path / "a.csv").read_bytes() == b"new"
+    requests.clear()
+    os.mkfifo(tmp_path / "pipe")
+    for place in (tmp_path, tmp_path / "pipe"):
+        with pytest.raises(ValueError, match="isn't a file"):
+            sb.files.save(record, "a.csv", place)
+    assert (tmp_path / "pipe").is_fifo()
+    assert requests == []
+
+
+def test_another_sign_in_replaces_a_header():
+    sb, requests = mocked({"token": "ann", "record": {"id": "a"}}, headers={"authorization": "sb_key", "X-App": "x"})
+    sb.collection("users").impersonate("a").send("/x")
+    assert [r.headers["authorization"] for r in requests] == ["sb_key", "ann"]
+    assert requests[1].headers["x-app"] == "x"
+
+
+def test_a_new_member_never_gets_more_rights_than_asked_for():
+    for version, count in (("2.8.2", 1), ("1.9.9", 1), ("", 1), ("2.8.3", 2), ("2.10.0", 2), ("3.0.0-rc.1", 2)):
+        sb, requests = mocked({"version": version, "id": "ann"})
+        if count == 1:
+            # (the server would make an owner)
+            with pytest.raises(RuntimeError, match=r"2\.8\.3"):
+                sb.admin.team.add_member("a@b.co", "p", "viewer")
+        else:
+            assert sb.admin.team.add_member("a@b.co", "p", "viewer")["id"] == "ann"
+            assert requests[1].url.params["role"] == "viewer"
+        assert len(requests) == count, version
+
+
+def test_clients_that_share_connections_share_no_cookies():
+    def answer(environ, start):
+        start("200 OK", [("Set-Cookie", "session=ann; Path=/"), ("Content-Type", "application/json")])
+        return [json.dumps({"cookie": environ.get("HTTP_COOKIE")}).encode()]
+
+    with make_server("127.0.0.1", 0, answer, handler_class=QuietHandler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with Slonbase(f"http://127.0.0.1:{server.server_port}") as sb:
+            sb.send("/")
+            assert sb.with_options(auth_store=AuthStore("sb_other")).send("/") == {"cookie": None}
+        server.shutdown()
+
+
+class QuietHandler(WSGIRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+def test_there_is_a_method_for_every_endpoint(tmp_path):
+    """tests/unit/endpoints.txt has the endpoints of the API reference."""
+    lines = (Path(__file__).parent / "endpoints.txt").read_text().splitlines()
+    wanted = [line for line in lines if line and not line.startswith("#")]
+
+    def answer(request):
+        if request.url.path.endswith("/api/realtime") and request.method == "GET":
+            return httpx.Response(200, content=iter([b'event: PB_CONNECT\ndata: {"clientId":"c1"}\n\n']))
+        if request.url.path.endswith("/import") and request.method == "POST":
+            return {"imported": 0, "failed": 0, "errors": []}
+        return {**EMPTY, "token": "t", "record": {"id": "x"}, "otpId": "x", "secret": "x"}
+
+    sb, requests = mocked(answer)
+    c, admin = sb.collection("ID"), sb.admin
+    file = FileUpload("a", b"")
+    record = {"id": "ID", "collectionId": "ID"}
+    for call, *args in [
+        (c.get_list,), (c.get_one, "ID"), (c.create, {}), (c.update, "ID", {}), (c.upsert, {}), (c.delete, "ID"),
+        (c.aggregate,), (c.get_history, "ID"), (c.import_records, []), (c.refresh,), (c.revoke_tokens, "ID"),
+        (c.list_auth_methods,), (c.auth_with_password, "a", "b"), (c.auth_with_otp, "a", "b"),
+        (c.auth_with_oauth2_code, "a", "b", "c", "d"), (c.auth_refresh,), (c.request_otp, "a"), (c.impersonate, "ID"),
+        (c.request_verification, "a"), (c.confirm_verification, "a"), (c.request_password_reset, "a"),
+        (c.confirm_password_reset, "a", "b", "b"), (c.request_email_change, "a"), (c.confirm_email_change, "a", "b"),
+        (sb.create_batch().send,), (sb.files.get_token,), (sb.files.download, record, "ID"),
+        (sb.collections.get_list,), (sb.collections.get_one, "ID"), (sb.collections.create, {}),
+        (sb.collections.update, "ID", {}), (sb.collections.delete, "ID"), (sb.collections.truncate, "ID"),
+        (sb.collections.import_collections, []), (sb.collections.get_scaffolds,),
+        (sb.collections.get_oauth2_providers,),
+        (sb.collections.dry_run_view, "a"), (sb.collections.get_counts,), (sb.collections.get_time_series,),
+        (sb.settings.get_all,), (sb.settings.update, {}), (sb.settings.test_s3,),
+        (sb.settings.test_email, "a", "b", "c"),
+        (sb.settings.generate_apple_client_secret, "a", "b", "c", "d", 1), (sb.settings.preview_mail, {}),
+        (sb.settings.explain_rate_limits, "GET", "/"), (sb.logs.get_list,), (sb.logs.get_one, "ID"),
+        (sb.logs.get_stats,),
+        (sb.logs.truncate,), (sb.backups.get_full_list,), (sb.backups.create,), (sb.backups.upload, file),
+        (sb.backups.restore, "ID"), (sb.backups.delete, "ID"), (sb.crons.get_full_list,), (sb.crons.run, "ID"),
+        (sb.sql.run, "a"), (sb.sql.get_status,), (sb.health.check,), (admin.projects.get_full_list,),
+        (admin.projects.create, "a"), (admin.projects.get_one, "ID"), (lambda: admin.projects.update("ID", hosts=[]),),
+        (admin.projects.delete, "ID"), (admin.projects.restart, "ID"), (admin.projects.get_settings, "ID"),
+        (admin.projects.update_settings, "ID", {}), (admin.projects.get_overview,), (admin.team.get_all,),
+        (admin.team.get_me,), (admin.team.set_role, "ID", "viewer"), (admin.team.create_key, "a"),
+        (admin.team.delete_key, "ID"), (admin.automations.get_full_list,), (admin.automations.create, {}),
+        (admin.automations.update, "ID", {}), (admin.automations.delete, "ID"), (admin.automations.run, "ID"),
+        (admin.automations.preview, {}), (admin.jobs.get_runs,), (admin.templates.get_full_list,),
+        (admin.templates.create, {}), (admin.templates.update, "ID", {}), (admin.templates.delete, "ID"),
+        (admin.templates.preview, "a", "b"), (admin.templates.test, "ID", "a"), (admin.templates.send, "ID", "a"),
+        (admin.branding.get_full_list,), (admin.branding.upload, file), (admin.branding.rename, "ID", "a"),
+        (admin.branding.delete, "ID"), (lambda: sb.send(admin.branding.get_url("ID").split("/p/blog")[1]),),
+        (admin.extensions.get_all,), (admin.extensions.get_settings,), (admin.extensions.update_settings, "ID", {}),
+        (admin.system.get_status,), (admin.system.get_warnings,), (admin.system.get_storage,),
+        (admin.system.clear_thumbs,),
+        (lambda: c.subscribe().__enter__().close(),),
+        (lambda: sb.backups.save("ID", tmp_path / "b.zip"),),
+    ]:  # fmt: skip
+        # (the address is what counts here)
+        with contextlib.suppress(OSError):
+            call(*args)
+
+    seen = {f"{request.method} {request.url.path.removeprefix('/p/blog')}" for request in requests}
+    assert [line for line in wanted if re.sub(r"\{\w+\}", "ID", line) not in seen] == []

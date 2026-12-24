@@ -103,7 +103,7 @@ def test_several_topics():
 
 def test_topics_need_a_name():
     sb = Server().client
-    calls = [sb.realtime.subscribe, sb.topic("").subscribe, lambda: sb.collection("posts").subscribe("")]
+    calls = [sb.realtime.subscribe, lambda: sb.topic("a?options=x"), lambda: sb.collection("posts").subscribe("")]
     for subscribe in calls:
         with pytest.raises(ValueError, match="topic"):
             subscribe()

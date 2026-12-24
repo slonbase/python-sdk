@@ -15,14 +15,30 @@ from pathlib import Path, PurePath
 from typing import IO, Any
 from urllib.parse import quote
 
+from ._errors import not_found
 from ._models import FileUpload
 
 Texts = str | Sequence[str]
 
 
 def segment(value: str) -> str:
-    """A part of a path."""
-    return quote(value, safe="")
+    """A part of a path. An empty one would name the whole list."""
+    if not value:
+        raise not_found("")
+    return check_path(quote(value, safe=""))
+
+
+def check_path(path: str) -> str:
+    """Refuses a path with a ``.`` or ``..`` in it.
+
+    Quoting leaves them as they are, and httpx takes them for steps up the path: with an id of
+    ``..``, a request about a record would be one about its collection.
+    """
+    address = re.split(r"[?#]", path, maxsplit=1)[0]
+    parts = re.split(r"[/\\]", re.sub(r"[\t\r\n]", "", address))
+    if any(re.fullmatch(r"(\.|%2e){1,2}[\0- ]*", part, re.IGNORECASE) for part in parts):
+        raise not_found(path)
+    return path
 
 
 def joined(value: Texts | None) -> str | None:
