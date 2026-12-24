@@ -163,7 +163,8 @@ class Slonbase:
 
             sb.filter("title ~ {:text} && created > {:since}", text=text, since=since)
 
-        It raises a ``ValueError`` for a text that ends with a backslash, which a filter can't hold.
+        It raises a ``ValueError`` for a text that ends with a backslash, which servers up to 2.8.3
+        can't read; there, one with a backslash elsewhere finds nothing.
         """
         return make_filter(raw, {**(params or {}), **values})
 

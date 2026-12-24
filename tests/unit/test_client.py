@@ -238,7 +238,7 @@ def test_filter():
         == "a = '{:b}' && b = true && c = null && d = 1.5"
     )
     assert sb.filter("a = {:my key}", {"my key": "it's"}) == 'a = "it\'s"'
-    assert sb.filter("{:raw}", raw=[1, 'a"']) == r"""'[1,"a\""]'"""
+    assert sb.filter("{:raw}", raw=[1, 'a"']) == r"""'[1,"a\\""]'"""
     for value, text in [
         (1e-7, "0.0000001"),
         (1e21, "1000000000000000000000"),
@@ -258,7 +258,8 @@ def test_filter():
 def read_text(text, every):
     """Reads the text at the start of a filter, and returns it with what follows.
 
-    ``every``: every backslash starts an escape; if not, only one before the quote.
+    ``every``: every backslash starts an escape; if not, as up to slonbase 2.8.3, only one before
+    the quote.
     """
     mark, result, i = text[0], "", 1
     escapes = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"'}
@@ -284,7 +285,7 @@ def test_no_text_gets_out_of_its_quotes():
             for every in (False, True):
                 read, rest = read_text(written, every)
                 assert rest == " && b", text
-                assert "\\" in text or read == text
+                assert read == text or ("\\" in text and not every), text
             checked += 1
     assert checked > 10_000
 

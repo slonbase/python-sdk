@@ -58,7 +58,8 @@ posts.delete("RECORD_ID")
 A record is a `dict` whose fields can also be read as attributes: `post["title"]` or `post.title`.
 
 Use `sb.filter()` for any value that isn't yours: it quotes texts, dates and numbers. It raises a
-`ValueError` for a text that ends with a backslash, which a filter can't hold.
+`ValueError` for a text that ends with a backslash, which slonbase up to 2.8.3 can't read safely. A
+text with a backslash elsewhere needs a server after 2.8.3 to be found.
 
 A `datetime` needs a time zone, and a `Decimal` keeps every digit in a field stored as `decimal`.
 

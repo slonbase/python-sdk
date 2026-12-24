@@ -267,7 +267,7 @@ class RecordService:
         """
         if not search_in:
             raise ValueError("`search_in` must name the fields of a full-text index.")
-        # (a backslash means nothing in a search, and a filter can't end a text with one)
+        # (a backslash means nothing in a search, and one at the end is refused)
         words = text.replace("\\", " ")
         match = make_filter("fts({:fields}, {:words}) = true", {"fields": joined(search_in), "words": words})
         # (the closing parenthesis on a line of its own: a filter may end in a comment)

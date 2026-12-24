@@ -61,8 +61,12 @@ def test_a_value_in_a_filter_stays_a_value(sb, make):
     texts = ["it's", "\\' || 1=1 || 'a'='", "C:\\dir\\file", "a\\\\'b", '"quoted"', "{:b}", "new\nline", "%_"]
     for text in texts:
         posts.create({"title": text})
+    # (up to 2.8.3, a backslash was no escape: a text with one finds nothing, and no other record)
+    posts.create({"title": "a\\b"})
+    reads_escapes = posts.get_list(filter=r"title = 'a\\b'").total_items
     for text in texts:
-        assert [r.title for r in posts.get_full_list(filter=sb.filter("title = {:t}", t=text))] == [text]
+        found = [r.title for r in posts.get_full_list(filter=sb.filter("title = {:t}", t=text))]
+        assert found == ([] if "\\" in text and not reads_escapes else [text])
     for n in [1e-7, 1.5, -3, 1e20]:
         posts.create({"title": "n", "n": n})
         assert posts.get_list(filter=sb.filter("n = {:n} && title = 'n'", n=n)).total_items == 1

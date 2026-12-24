@@ -92,13 +92,12 @@ def filter_value(value: Any) -> str:
         text = str(value)
     else:
         text = to_json(value)
-    # What is written must end where it should whether or not a server takes a backslash before
-    # another one as an escape. That needs an odd number of them before a quote within the text,
-    # and none before the last one.
+    # A server up to 2.8.3 takes a backslash for an escape only before the closing quote. Written
+    # like this a text ends where it should there too, unless its last character is a backslash.
     if text.endswith("\\"):
         raise ValueError("A filter can't hold a text that ends with a backslash.")
     mark = '"' if "'" in text and '"' not in text else "'"
-    escaped = re.sub(rf"(\\*){mark}", lambda m: m[1] * 2 + "\\" + mark, text)
+    escaped = text.replace("\\", "\\\\").replace(mark, "\\" + mark)
     return mark + escaped + mark
 
 
