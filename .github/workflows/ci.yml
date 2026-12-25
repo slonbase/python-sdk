@@ -83,3 +83,18 @@ jobs:
           tar xzf "$archive"
           echo "SLONBASE_BIN=$PWD/slonbase" >> "$GITHUB_ENV"
       - run: uv run --locked scripts/test_server.sh
+
+  # The one check a pull request needs: every job above passed. It also runs when they fail or are
+  # cancelled, because a required check that was skipped counts as passed.
+  passed:
+    name: CI passed
+    if: ${{ always() }}
+    needs: [unit, lint, server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
