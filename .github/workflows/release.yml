@@ -30,4 +30,8 @@ jobs:
       - name: Check that the tag is the package's version
         run: test "$GITHUB_REF_NAME" = "v$(uvx hatch version)"
       - run: uv build
+      # Shows on PyPI that the files were built here, from this tag. `uv publish` uploads the
+      # signatures it finds next to them. (The date fixes the versions of the tool's dependencies.)
+      - name: Sign the files
+        run: uvx --exclude-newer 2026-12-20T00:00:00Z pypi-attestations@0.0.32 sign dist/*
       - run: uv publish --trusted-publishing always
