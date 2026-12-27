@@ -661,7 +661,7 @@ def test_there_is_a_method_for_every_endpoint(tmp_path):
         (lambda: sb.backups.save("ID", tmp_path / "b.zip"),),
     ]:  # fmt: skip
         # (the address is what counts here)
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, SlonbaseError):
             call(*args)
 
     seen = {f"{request.method} {request.url.path.removeprefix('/p/blog')}" for request in requests}

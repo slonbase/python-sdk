@@ -75,9 +75,9 @@ class AggregateResult:
 class AuthResult:
     """A sign-in."""
 
-    token: str
+    token: str = field(repr=False)
     record: Record
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict, repr=False)
     """What the OAuth2 provider said, after an OAuth2 sign-in."""
 
 

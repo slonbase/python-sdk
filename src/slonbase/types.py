@@ -117,7 +117,8 @@ class EmailTemplate(TypedDict):
 
 class TemplateSent(TypedDict):
     id: str
-    queued: bool
+    queued: int
+    """How many emails were queued."""
     duplicate: bool
     """Whether nothing was sent, since the ``idempotency_key`` was used before."""
 

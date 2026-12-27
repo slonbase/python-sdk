@@ -149,6 +149,8 @@ sends, and `sb.realtime.subscribe("posts/*", "custom/room-1")` several topics ov
   connected may see.
 - The loop of the blocking client holds its thread. To end it from another one, call
   `events.close()`.
+- To wait for an event with a time limit, use `asyncio.wait_for(anext(events), 5)` with
+  `AsyncSlonbase`. What comes when the time is up is there the next time.
 
 ## Signing in
 
@@ -173,6 +175,9 @@ sb.auth_store.record  # who is signed in
 sb.auth_store.clear()  # sign out
 users.revoke_tokens(sb.auth_store.record.id)  # or on every device
 ```
+
+A new password ends every token of a record. After you change the password of who is signed in, sign
+in again.
 
 In a web app, **make a client for each request or user**, so that one's sign-in is never another's.
 Clients can share their connections:
@@ -238,7 +243,16 @@ A read is tried up to two times again when the network fails or the server is bu
 Quote a value that you put in a path yourself, with `urllib.parse.quote(name, safe="")`. A path with
 a `.` or `..` between its slashes is refused, since it would lead elsewhere.
 
+A client may be used by several threads, and stays usable in a process that is forked from yours. An
+`AsyncSlonbase` belongs to one event loop at a time.
+
 For a proxy or your own certificates, give it an `http_client` of [httpx](https://www.python-httpx.org).
+Such a client keeps its own limits (100 connections, unless you say otherwise, of which each
+subscription takes one), and must be made after a fork, not before.
+
+httpx logs the address of each request at the level `INFO`, and the address of a protected file has its
+token in it, which is good for a few minutes. If you keep such logs, raise the level:
+`logging.getLogger("httpx").setLevel("WARNING")`.
 
 ## Coming from PocketBase
 

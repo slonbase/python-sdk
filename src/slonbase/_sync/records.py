@@ -1,6 +1,8 @@
 # Generated from ../_async by scripts/generate_sync.py: change that file, not this one.
 from __future__ import annotations
 
+import random
+import re
 import time
 import webbrowser
 from collections.abc import Iterator, Callable, Iterable, Mapping
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from .client import Slonbase
 
 _CHUNK = 256 * 1024
+_PAGE = ("items", "page", "perPage")
 
 
 class RecordService:
@@ -77,7 +80,7 @@ class RecordService:
             "skipTotal": True if skip_total else None,
             "cursor": cursor,
         }
-        return to_list(self._client.send(self._path, query=query))
+        return to_list(self._client._data(self._path, query=query, has=_PAGE))
 
     def get_full_list(
         self,
@@ -89,8 +92,13 @@ class RecordService:
         fields: Texts | None = None,
     ) -> list[Record]:
         """Every record, asked for ``batch`` at a time. For very many, see :meth:`iterate`."""
-        pages = self._pages(batch, filter=filter, sort=sort, expand=expand, fields=fields)
-        return [record for page in pages for record in page]
+        # (each page would be shuffled anew, and repeat records of the others)
+        shuffled = re.match(r"\s*[+-]?@random\s*(,|$)", joined(sort) or "") is not None
+        pages = self._pages(batch, filter=filter, sort=None if shuffled else sort, expand=expand, fields=fields)
+        records = [record for page in pages for record in page]
+        if shuffled:
+            random.shuffle(records)
+        return records
 
     def iterate(
         self,
@@ -115,6 +123,7 @@ class RecordService:
         records added or removed meanwhile make it neither skip nor repeat any."""
         if batch < 1:
             raise ValueError("`batch` must be more than 0.")
+        order = joined(options.get("sort")) or ""
         cursor: str | None = ""
         page = 1
         while True:
@@ -125,12 +134,24 @@ class RecordService:
                 if cursor != "" or error.status != 400:
                     raise
                 cursor = None
+                if "@nearest" in order:
+                    # (pages could repeat and miss some of those at the same distance)
+                    options["sort"] = f"{order},id"
                 result = self.get_list(page, batch, skip_total=True, **options)
+                if "@random" in order and len(result.items) >= result.per_page:
+                    more = self.get_list(2, batch, skip_total=True, **options)
+                    if more.items:
+                        raise ValueError(
+                            "`@random` shuffles each page anew, so that pages repeat and miss records. "
+                            "Use get_full_list() with `@random` first, or a larger `batch`."
+                        ) from None
             yield result.items
             # (there is none from an older server)
-            cursor = None if cursor is None else result.cursor
+            asked, cursor = cursor, None if cursor is None else result.cursor
             if cursor == "":
                 return
+            if cursor is not None and cursor == asked:
+                raise SlonbaseError("The server gave the same page twice.", url=self._client.build_url(self._path))
             # (the server may give fewer at a time than asked for)
             if cursor is None and (not result.items or len(result.items) < result.per_page):
                 return
@@ -151,20 +172,20 @@ class RecordService:
         return result.items[0]
 
     def get_one(self, id: str, *, expand: Texts | None = None, fields: Texts | None = None) -> Record:
-        return to_record(self._client.send(self._one(id), query=_shape(expand, fields)))
+        return to_record(self._client._data(self._one(id), query=_shape(expand, fields)))
 
     def create(
         self, body: Mapping[str, Any], *, expand: Texts | None = None, fields: Texts | None = None
     ) -> Record:
         """Creates a record. A file is an open file, a ``Path`` or a ``FileUpload``."""
-        return to_record(self._client.send(self._path, method="POST", body=body, query=_shape(expand, fields)))
+        return to_record(self._client._data(self._path, method="POST", body=body, query=_shape(expand, fields)))
 
     def update(
         self, id: str, body: Mapping[str, Any], *, expand: Texts | None = None, fields: Texts | None = None
     ) -> Record:
         """Changes a record. When it is the signed-in one, ``auth_store.record`` changes with it."""
         query = _shape(expand, fields)
-        record = to_record(self._client.send(self._one(id), method="PATCH", body=body, query=query))
+        record = to_record(self._client._data(self._one(id), method="PATCH", body=body, query=query))
         self._keep_signed_in(id, record)
         return record
 
@@ -184,13 +205,13 @@ class RecordService:
         Needs slonbase 2.8.
         """
         query = {"onConflict": joined(on_conflict), **_shape(expand, fields)}
-        record = to_record(self._client.send(self._path, method="PUT", body=body, query=query))
-        self._keep_signed_in(str(record.get("id", "")), record)
+        record = to_record(self._client._data(self._path, method="PUT", body=body, query=query))
+        self._keep_signed_in(str(record.get("id") or body.get("id") or ""), record)
         return record
 
     def delete(self, id: str) -> None:
         """Deletes a record. When it is the signed-in one, this signs out."""
-        self._client.send(self._one(id), method="DELETE")
+        self._client._data(self._one(id), method="DELETE", kind=object)
         if self._is_signed_in(id):
             self._client.auth_store.clear()
 
@@ -245,7 +266,7 @@ class RecordService:
             "page": page,
             "perPage": per_page,
         }
-        data = self._client.send(f"{self._collection_path}/aggregate", query=query)
+        data = self._client._data(f"{self._collection_path}/aggregate", query=query, has=_PAGE)
         return AggregateResult(items=data["items"], page=data["page"], per_page=data["perPage"])
 
     def search(
@@ -308,7 +329,8 @@ class RecordService:
         """The changes of a record, the newest first, with who made them. The collection must have
         ``history`` turned on. Needs slonbase 2.8."""
         query = {"page": page, "perPage": per_page}
-        return to_list(self._client.send(f"{self._one(id)}/history", query=query), to_history)
+        data = self._client._data(f"{self._one(id)}/history", query=query, has=_PAGE)
+        return to_list(data, to_history)
 
     def import_records(
         self,
@@ -333,26 +355,26 @@ class RecordService:
             format = "ndjson"
         elif format not in ("csv", "ndjson"):
             raise ValueError('`format` must be "csv" or "ndjson".')
-        response = self._client._request(
-            "POST",
+        result = self._client._data(
             f"{self._collection_path}/import",
+            method="POST",
             query={"format": format, "atomic": atomic or None, "realtime": realtime or None},
             body=_chunks(data),
             headers={"Content-Type": "text/csv" if format == "csv" else "application/x-ndjson"},
             slow=True,
+            has=("imported", "failed", "errors"),
         )
-        result = response.json()
         return ImportResult(result["imported"], result["failed"], result["errors"])
 
     def refresh(self) -> None:
         """Runs a materialized view's query again, for superusers. Needs slonbase 2.8."""
-        self._client._request("POST", f"{self._collection_path}/refresh", slow=True)
+        self._client._data(f"{self._collection_path}/refresh", method="POST", slow=True, kind=object)
 
     # --- signing in --------------------------------------------------------------------------------
 
     def list_auth_methods(self) -> dict[str, Any]:
         """The ways to sign in to this collection."""
-        methods: dict[str, Any] = self._client.send(f"{self._collection_path}/auth-methods")
+        methods: dict[str, Any] = self._client._data(f"{self._collection_path}/auth-methods")
         return methods
 
     def auth_with_password(
@@ -373,7 +395,7 @@ class RecordService:
     def request_otp(self, email: str) -> str:
         """Emails a one-time password, and returns the ``otp_id`` to sign in with."""
         path = f"{self._collection_path}/request-otp"
-        otp_id: str = (self._client.send(path, method="POST", body={"email": email}))["otpId"]
+        otp_id: str = (self._client._data(path, method="POST", body={"email": email}, has=("otpId",)))["otpId"]
         return otp_id
 
     def auth_with_otp(
@@ -447,11 +469,18 @@ class RecordService:
             # (the provider hands the state on to the server, which sends the code to this connection)
             state = answers._client_id
             address = urlsplit(found["authURL"] + quote(redirect_url, safe=""))
+            if address.scheme not in ("http", "https"):
+                # (a browser would open a local file, or another program)
+                raise SlonbaseError("The provider's address isn't one of the web.")
             query = {**dict(parse_qsl(address.query, keep_blank_values=True)), "state": state}
             if scopes:
-                query["scope"] = " ".join(scopes)
+                query["scope"] = scopes if isinstance(scopes, str) else " ".join(scopes)
             opened = open_url(urlunsplit(address._replace(query=urlencode(query, quote_via=quote))))
-            answer = answers._wait_for(lambda data: data.get("state") == state, ends)
+            if open_url is webbrowser.open and not opened:
+                raise SlonbaseError(
+                    "No web browser was found: give an `open_url` that shows the address, such as print."
+                )
+            answer = answers._wait_for(lambda data: isinstance(data, dict) and data.get("state") == state, ends)
         if answer.get("error") or not answer.get("code"):
             raise SlonbaseError(f"The provider didn't sign you in: {answer.get('error') or 'it gave no code'}.")
         return self.auth_with_oauth2_code(
@@ -465,7 +494,8 @@ class RecordService:
         )
 
     def auth_refresh(self, *, expand: Texts | None = None, fields: Texts | None = None) -> AuthResult:
-        """Trades the token for a new one, with the record as it is now."""
+        """Trades the token for a new one, with the record as it is now. If someone signs in or out
+        meanwhile, that stands."""
         return self._sign_in("auth-refresh", None, None, expand, fields)
 
     def impersonate(self, id: str, duration: int = 0) -> Slonbase:
@@ -474,13 +504,13 @@ class RecordService:
         :param duration: How many seconds the token lasts, in place of the collection's setting.
         """
         path = f"{self._collection_path}/impersonate/{segment(id)}"
-        data = self._client.send(path, method="POST", body={"duration": duration})
+        data = self._client._data(path, method="POST", body={"duration": duration}, has=("token", "record"))
         return self._client.with_options(auth_store=AuthStore(data["token"], to_record(data["record"])))
 
     def revoke_tokens(self, id: str) -> None:
         """Signs a record out everywhere: all its tokens stop working. For the record itself, which
         signs this client out too, or a superuser."""
-        self._client.send(f"{self._one(id)}/revoke-tokens", method="POST")
+        self._client._data(f"{self._one(id)}/revoke-tokens", method="POST", kind=object)
         if self._is_signed_in(id):
             self._client.auth_store.clear()
 
@@ -490,8 +520,11 @@ class RecordService:
         self._post("request-password-reset", {"email": email})
 
     def confirm_password_reset(self, token: str, password: str, password_confirm: str) -> None:
+        """Sets a new password. When it is the signed-in record's, this signs out: its tokens ended."""
         body = {"token": token, "password": password, "passwordConfirm": password_confirm}
         self._post("confirm-password-reset", body)
+        if self._is_about(token):
+            self._client.auth_store.clear()
 
     def request_verification(self, email: str) -> None:
         self._post("request-verification", {"email": email})
@@ -521,7 +554,7 @@ class RecordService:
         return f"{self._path}/{segment(id)}"
 
     def _post(self, action: str, body: Mapping[str, Any]) -> None:
-        self._client.send(f"{self._collection_path}/{action}", method="POST", body=body)
+        self._client._data(f"{self._collection_path}/{action}", method="POST", body=body, kind=object)
 
     def _sign_in(
         self,
@@ -534,9 +567,21 @@ class RecordService:
         if body is not None and mfa_id:
             body = {**body, "mfaId": mfa_id}
         path = f"{self._collection_path}/{action}"
-        data = self._client.send(path, method="POST", body=body, query=_shape(expand, fields))
+        if fields:
+            # (these pick from the whole answer, and the client can't do without its two parts)
+            names = [name.strip() for name in (joined(fields) or "").split(",")]
+            for needed in ("token", "record"):
+                if not any(name == "*" or re.split(r"[.:]", name)[0] == needed for name in names):
+                    names.append(needed)
+            fields = ",".join(names)
+        query = _shape(expand, fields)
+        store = self._client.auth_store
+        before = store.token
+        data = self._client._data(path, method="POST", body=body, query=query, has=("token", "record"))
         result = AuthResult(data["token"], to_record(data["record"]), data.get("meta") or {})
-        self._client.auth_store.save(result.token, result.record)
+        # (a renewal must not undo a sign-out, or another sign-in, of the time it took)
+        if body is not None or store.token == before:
+            store.save(result.token, result.record)
         return result
 
     def _is_signed_in(self, id: str) -> bool:
@@ -544,7 +589,9 @@ class RecordService:
         return (
             record is not None
             and record.get("id") == id
-            and self.id_or_name in (record.get("collectionId"), record.get("collectionName"))
+            # (the server finds a collection by its name in any case)
+            and self.id_or_name.lower()
+            in (str(record.get("collectionId")).lower(), str(record.get("collectionName")).lower())
         )
 
     def _is_about(self, token: str) -> bool:

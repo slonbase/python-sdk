@@ -126,9 +126,10 @@ def test_asyncio(root, make, proxy):
                     seen.append(event.record.title)
 
             async def until(count):
-                async with asyncio.timeout(10):
-                    while len(seen) < count:
-                        await asyncio.sleep(0.01)
+                ends = time.monotonic() + 10
+                while len(seen) < count:
+                    assert time.monotonic() < ends
+                    await asyncio.sleep(0.01)
 
             async with subscription:
                 task = asyncio.create_task(listen())

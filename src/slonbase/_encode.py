@@ -85,7 +85,7 @@ def filter_value(value: Any) -> str:
     if isinstance(value, (int, Decimal)):
         text = format(value, "d" if isinstance(value, int) else "f")
     elif isinstance(value, str):
-        text = str(value)
+        text = str.__str__(value)  # (str() of an enum's member is its name)
     elif isinstance(value, date):
         text = format_date(value)
     elif isinstance(value, uuid.UUID):
@@ -123,6 +123,10 @@ def query_string(query: Mapping[str, Any]) -> str:
 def _query_text(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return str(int(value))
     if isinstance(value, date):
         return format_date(value)
     return to_json(value) if isinstance(value, dict) else str(value)
@@ -239,4 +243,7 @@ def _open(value: Any, form: Form) -> tuple[str, Any, str]:
     else:
         given = getattr(value, "name", None)
         name, content = PurePath(given).name if isinstance(given, str) else "file", value
+    if content_type and re.search(r"[\0-\x1f\x7f]", content_type):
+        # (it would start another header, and could name another field)
+        raise ValueError("A content type can't have a line break.")
     return name, content, content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"

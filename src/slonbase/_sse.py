@@ -32,13 +32,18 @@ class EventParser:
     """
 
     def __init__(self) -> None:
-        self._rest = b""
+        self._rest: list[bytes] = []
         self._name = ""
         self._data: list[str] = []
 
     def feed(self, chunk: bytes) -> list[tuple[str, str]]:
         events = []
-        *lines, self._rest = (self._rest + chunk).split(b"\n")
+        if b"\n" not in chunk:
+            # (joined once the line is whole: joining at each piece takes the square of its length)
+            self._rest.append(chunk)
+            return []
+        *lines, rest = b"".join([*self._rest, chunk]).split(b"\n")
+        self._rest = [rest]
         for raw in lines:
             line = raw.removesuffix(b"\r").decode("utf-8", "replace")
             if not line:
@@ -79,6 +84,9 @@ def may_pass(error: SlonbaseError) -> bool:
 
 def interrupt(response: httpx.Response) -> None:
     """Ends a read that another thread or task is waiting in."""
+    if not response.http_version.startswith("HTTP/1"):
+        # (other requests share the connection; the reader sees it when the server next writes)
+        return
     stream = response.extensions.get("network_stream")
     connection = stream.get_extra_info("socket") if stream is not None else None
     if connection is not None:
