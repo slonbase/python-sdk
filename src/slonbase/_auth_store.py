@@ -19,7 +19,7 @@ def token_payload(token: str) -> dict[str, Any]:
     try:
         part = token.split(".")[1]
         payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
-    except (IndexError, ValueError):
+    except (IndexError, ValueError, RecursionError):
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -38,7 +38,7 @@ class AuthStore:
     def __repr__(self) -> str:
         # (never the token: this ends up in logs)
         who = "API key" if self.token.startswith(_API_KEY_PREFIX) else self.record and self.record.get("id")
-        return f"<AuthStore {who or 'signed out'}>"
+        return f"<AuthStore {who or ('signed in' if self.token else 'signed out')}>"
 
     @property
     def token(self) -> str:
@@ -78,9 +78,12 @@ class AuthStore:
     def on_change(self, listener: Listener) -> Callable[[], None]:
         """Calls ``listener(token, record)`` at each sign-in and sign-out. Returns how to stop."""
         self._listeners.append(listener)
+        listening = True
 
         def stop() -> None:
-            if listener in self._listeners:
+            nonlocal listening
+            if listening:
+                listening = False
                 self._listeners.remove(listener)
 
         return stop

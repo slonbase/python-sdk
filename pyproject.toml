@@ -40,7 +40,7 @@ dev = ["mypy>=1.13", "pytest>=8", "ruff>=0.8"]
 path = "src/slonbase/_version.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "scripts", "CHANGELOG.md"]
+include = ["/src", "/tests", "/scripts", "/CHANGELOG.md"]
 
 [tool.ruff]
 line-length = 120
@@ -61,3 +61,4 @@ files = ["src", "scripts"]
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]
 addopts = "--import-mode=importlib"
+pythonpath = ["tests/unit"]

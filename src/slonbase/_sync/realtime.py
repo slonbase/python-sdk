@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import re
 import time
@@ -15,6 +16,7 @@ from time import sleep
 
 from .._errors import SlonbaseError
 from .._models import Message
+from .._retry import seconds
 from .._sse import CONNECT, FIRST_RETRY, MAX_RETRY, SILENCE, EventParser, interrupt, may_pass, parse_data, topic_key
 
 if TYPE_CHECKING:
@@ -49,12 +51,24 @@ class Subscription(Generic[T]):
         self._chunks: Iterator[bytes] | None = None
         self._reading = False
         self._closed = False
+        # (whether a connection was lost, and is not back yet or not yet told of)
+        self._lost = False
+        self._delay = FIRST_RETRY
+        self._since = 0.0
+        self._asked = 0.0
         # (the id the server knows the connection by: one that comes back has another)
         self._client_id = ""
 
     def __enter__(self) -> Subscription[T]:
-        if self._response is None:
-            self._connect()
+        if self._client_id and self._closed:
+            raise SlonbaseError("This subscription has ended: make a new one.")
+        try:
+            if self._response is None and not self._closed:
+                self._connect()
+        except SlonbaseError:
+            # (closed by another thread or task, the loop over it just ends)
+            if not self._closed:
+                raise
         return self
 
     def __exit__(
@@ -67,6 +81,10 @@ class Subscription(Generic[T]):
 
     def close(self) -> None:
         """Ends the subscription. A loop over it ends too, also one in another thread or task."""
+        self._closed = True
+        self._end()
+
+    def _end(self) -> None:
         self._closed = True
         response = self._response
         if response is None:
@@ -82,23 +100,46 @@ class Subscription(Generic[T]):
 
     def __next__(self) -> T:
         while not self._closed:
-            if self._pending:
+            if self._pending and not self._lost:
                 return self._pending.popleft()
-            try:
-                if self._response is None:
-                    self._connect()
-                else:
-                    self._take()
-            except SlonbaseError as error:
-                if self._closed:
-                    break
-                if self._response is None or not may_pass(error):
-                    self.close()
-                    raise
-                logger.warning("The realtime connection was lost: %s", error)
-                self._reconnect()
+            self._step()
         self._disconnect()
         raise StopIteration
+
+    def _step(self) -> None:
+        # (in a task of its own: whoever waits may be cancelled, as by `asyncio.wait_for()`, which
+        # would end the connection. It goes on, and what came is there when they ask again.)
+        self._advance()
+
+    def _advance(self) -> None:
+        """Reads once, or connects."""
+        try:
+            if self._lost:
+                self._reconnect()
+            elif self._response is None:
+                self._connect()
+            else:
+                self._take()
+        except SlonbaseError as error:
+            if self._closed:
+                return
+            if self._lost or self._response is None or not may_pass(error):
+                self._end()
+                raise
+            logger.warning("The realtime connection was lost: %s", error)
+            self._lost = True
+            self._disconnect()
+            return
+        if self._lost and not self._closed:
+            self._tell()
+
+    def _tell(self) -> None:
+        """Says that the connection is back."""
+        try:
+            if self._on_reconnect:
+                result = self._on_reconnect()
+        finally:
+            self._lost = False
 
     def _wait_for(self, matches: Callable[[T], bool], ends: float) -> T:
         """The first event that matches, on this very connection, until a time of the monotonic
@@ -113,12 +154,17 @@ class Subscription(Generic[T]):
 
     def _take(self) -> list[tuple[str, str]]:
         """Reads what comes next, and keeps the events of the topics."""
-        assert self._chunks is not None
         self._reading = True
         try:
-            chunk = self._chunks.__next__()
+            # (looked at after `_reading` is set, as `close()` does it the other way round)
+            chunks = self._chunks
+            if self._closed or chunks is None:
+                raise SlonbaseError("The subscription was closed.")
+            chunk = chunks.__next__()
         except StopIteration:
             raise SlonbaseError("The server closed the realtime connection.") from None
+        except SlonbaseError:
+            raise
         except Exception as error:
             # (closing it while it is read may raise anything)
             if not self._closed and not isinstance(error, httpx.HTTPError):
@@ -129,7 +175,10 @@ class Subscription(Generic[T]):
         events = self._parser.feed(chunk)
         for name, data in events:
             if name in self._topics:
-                self._pending.append(self._convert(self._topics[name], parse_data(data)))
+                try:
+                    self._pending.append(self._convert(self._topics[name], parse_data(data)))
+                except (AttributeError, KeyError, TypeError, ValueError) as error:
+                    raise SlonbaseError("The server sent an event that can't be read.") from error
         return events
 
     def _connect(self) -> None:
@@ -137,7 +186,7 @@ class Subscription(Generic[T]):
             "GET",
             "/api/realtime",
             headers={"Accept": "text/event-stream", "Cache-Control": "no-store"},
-            silence=SILENCE,
+            subscription=self,
         )
         self._parser = EventParser()
         self._response = response
@@ -146,9 +195,13 @@ class Subscription(Generic[T]):
             first = None
             while first is None:
                 first = next((data for name, data in self._take() if name == CONNECT), None)
-            self._client_id = str((parse_data(first) or {}).get("clientId") or "")
+            data = parse_data(first)
+            self._client_id = str(data.get("clientId") or "") if isinstance(data, dict) else ""
+            if not self._client_id:
+                raise SlonbaseError("The server opened no realtime connection.")
             body = {"clientId": self._client_id, "subscriptions": list(self._topics)}
             self._client._request("POST", "/api/realtime", body=body)
+            self._since = time.monotonic()
         except BaseException:
             self._disconnect()
             raise
@@ -159,23 +212,31 @@ class Subscription(Generic[T]):
             response.close()
 
     def _reconnect(self) -> None:
-        self._disconnect()
-        delay = FIRST_RETRY
-        while True:
+        if self._response is None and time.monotonic() - self._since > MAX_RETRY:
+            self._delay = FIRST_RETRY
+        while self._response is None:
             # (spread out, so that a restarted server isn't met by all its clients at once)
-            sleep(delay * random.uniform(0.5, 1))
+            delay, self._delay = self._delay * random.uniform(0.5, 1), min(self._delay * 2, MAX_RETRY)
+            self._pause(max(delay, self._asked))
             if self._closed:
                 return
             try:
                 self._connect()
-                break
+                self._asked = 0.0
             except SlonbaseError as error:
+                if self._closed:
+                    return
                 if not may_pass(error):
-                    self.close()
                     raise
-            delay = min(delay * 2, MAX_RETRY)
-        if self._on_reconnect and not self._closed:
-            result = self._on_reconnect()
+                self._asked = min(seconds(error._retry_after), SILENCE)
+
+    def _pause(self, delay: float) -> None:
+        """Waits, but not for long once it is closed."""
+        steps = math.ceil(delay / 0.25)
+        for _ in range(steps):
+            if self._closed:
+                return
+            sleep(delay / steps)
 
 
 class RealtimeService:
@@ -205,3 +266,5 @@ class Topic:
         """Receives the topic's messages: what was published, as Python values."""
         topic = f"custom/{self.name}"
         return Subscription(self._client, {topic_key(topic, {}): topic}, lambda _, data: data, on_reconnect)
+
+

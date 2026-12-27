@@ -52,8 +52,7 @@ class AdminService:
     def _call(
         self, method: str, path: str, body: Mapping[str, Any] | None = None, *, slow: bool = False, **query: Any
     ) -> Any:
-        response = self._client._request(method, path, body=body, query=query, slow=slow)
-        return response.json() if response.content else None
+        return self._client._data(path, method=method, body=body, query=query, slow=slow, kind=object)
 
 
 class ProjectService(AdminService):
@@ -90,7 +89,7 @@ class ProjectService(AdminService):
 
     def update(self, name: str, *, hosts: Sequence[str]) -> Project:
         """Sets its own host names."""
-        return cast(Project, self._call("PATCH", f"/api/projects/{segment(name)}", {"hosts": list(hosts)}))
+        return cast(Project, self._call("PATCH", f"/api/projects/{segment(name)}", {"hosts": _listed(hosts)}))
 
     def delete(self, name: str, *, backup: bool = True) -> ProjectDeleted:
         """DELETES a project with its database. A backup is made first, unless ``backup`` is false."""
@@ -153,7 +152,7 @@ class TeamService(AdminService):
         :param expires_days: 0, the default, is never.
         :param allowed_ips: Addresses or ranges it works from, such as ``10.0.0.0/8``; without any, all.
         """
-        body = {"name": name, "role": role, "expiresDays": expires_days, "allowedIPs": list(allowed_ips)}
+        body = {"name": name, "role": role, "expiresDays": expires_days, "allowedIPs": _listed(allowed_ips)}
         return cast(NewAPIKey, self._call("POST", "/api/team/keys", body))
 
     def delete_key(self, id: str) -> None:
@@ -242,7 +241,7 @@ class TemplateService(AdminService):
         body = _given({"to": to if isinstance(to, str) else list(to), "data": data})
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         path = f"/api/templates/{segment(id)}/send"
-        return cast(TemplateSent, self._client.send(path, method="POST", body=body, headers=headers))
+        return cast(TemplateSent, self._client._data(path, method="POST", body=body, headers=headers))
 
 
 class BrandingService(AdminService):
@@ -300,3 +299,8 @@ class SystemService(AdminService):
 
 def _given(body: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in body.items() if value is not None}
+
+
+def _listed(value: Sequence[str]) -> list[str]:
+    # (a text is a sequence too, of its letters)
+    return [value] if isinstance(value, str) else list(value)

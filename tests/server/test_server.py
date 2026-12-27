@@ -431,3 +431,32 @@ def test_the_async_client(root, make, tmp_path):
             assert error.value.status == 404
 
     asyncio.run(run())
+
+
+def test_random_and_odd_input(root, sb, make):
+    posts = sb.collection(make("posts", [TEXT, {"name": "role", "type": "text"}, {"name": "file", "type": "file"}]))
+    root.collection(posts.id_or_name).import_records({"title": str(n)} for n in range(45))
+    records = posts.get_full_list(sort="@random", batch=10)
+    assert len({record.id for record in records}) == len(records) == 45
+    with pytest.raises(ValueError):
+        next(posts.iterate(sort="@random", batch=10))
+    with pytest.raises(ValueError):
+        posts.create({"file": FileUpload("a.txt", b"a", 'text/plain\r\nX: "\r\n\r\nadmin')})
+    assert posts.get_list().total_items == 45
+
+
+def test_what_a_sign_in_leaves(root, sb, make):
+    name = make("users", [TEXT], type="auth")
+    ann = root.collection(name).create({"email": "a@x.test", "password": PASSWORD, "passwordConfirm": PASSWORD})
+    users = sb.collection(name.upper())
+    result = users.auth_with_password("a@x.test", PASSWORD, fields="record.email")
+    assert sb.auth_store.token == result.token != ""
+    users.auth_refresh(fields="record.id,record.collectionId,record.collectionName")
+    users.update(ann.id, {"title": "new"})
+    assert sb.auth_store.record.title == "new"
+
+
+def test_logs_by_cursor(root):
+    first = root.logs.get_list(1, 2, cursor="", skip_total=True)
+    second = root.logs.get_list(2, 2, cursor=first.cursor, skip_total=True)
+    assert not {log["id"] for log in first.items} & {log["id"] for log in second.items}

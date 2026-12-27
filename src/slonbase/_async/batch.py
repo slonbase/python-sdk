@@ -21,8 +21,8 @@ class AsyncBatch:
 
     async def send(self) -> list[dict[str, Any]]:
         """Sends the writes. The answers are in the same order: ``{"status", "body"}``."""
-        response = await self._client._request("POST", "/api/batch", body=to_batch_body(self._requests))
-        answers: list[dict[str, Any]] = response.json()
+        body = to_batch_body(self._requests)
+        answers: list[dict[str, Any]] = await self._client._data("/api/batch", method="POST", body=body, kind=list)
         return answers
 
 

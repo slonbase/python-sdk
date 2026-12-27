@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio  # async only
 import inspect  # async only
 import logging
+import math
 import random
 import re
 import time
@@ -15,6 +17,7 @@ from anyio import sleep
 
 from .._errors import SlonbaseError
 from .._models import Message
+from .._retry import seconds
 from .._sse import CONNECT, FIRST_RETRY, MAX_RETRY, SILENCE, EventParser, interrupt, may_pass, parse_data, topic_key
 
 if TYPE_CHECKING:
@@ -49,12 +52,25 @@ class AsyncSubscription(Generic[T]):
         self._chunks: AsyncIterator[bytes] | None = None
         self._reading = False
         self._closed = False
+        # (whether a connection was lost, and is not back yet or not yet told of)
+        self._lost = False
+        self._delay = FIRST_RETRY
+        self._since = 0.0
+        self._asked = 0.0
+        self._task: asyncio.Task[None] | None = None  # async only
         # (the id the server knows the connection by: one that comes back has another)
         self._client_id = ""
 
     async def __aenter__(self) -> AsyncSubscription[T]:
-        if self._response is None:
-            await self._connect()
+        if self._client_id and self._closed:
+            raise SlonbaseError("This subscription has ended: make a new one.")
+        try:
+            if self._response is None and not self._closed:
+                await self._connect()
+        except SlonbaseError:
+            # (closed by another thread or task, the loop over it just ends)
+            if not self._closed:
+                raise
         return self
 
     async def __aexit__(
@@ -67,6 +83,14 @@ class AsyncSubscription(Generic[T]):
 
     async def aclose(self) -> None:
         """Ends the subscription. A loop over it ends too, also one in another thread or task."""
+        self._closed = True
+        task = self._task  # async only
+        if task is not None and task is not asyncio.current_task():  # async only
+            task.cancel()  # async only
+            await asyncio.gather(task, return_exceptions=True)  # async only
+        await self._end()
+
+    async def _end(self) -> None:
         self._closed = True
         response = self._response
         if response is None:
@@ -82,23 +106,56 @@ class AsyncSubscription(Generic[T]):
 
     async def __anext__(self) -> T:
         while not self._closed:
-            if self._pending:
+            if self._pending and not self._lost:
                 return self._pending.popleft()
-            try:
-                if self._response is None:
-                    await self._connect()
-                else:
-                    await self._take()
-            except SlonbaseError as error:
-                if self._closed:
-                    break
-                if self._response is None or not may_pass(error):
-                    await self.aclose()
-                    raise
-                logger.warning("The realtime connection was lost: %s", error)
-                await self._reconnect()
+            await self._step()
         await self._disconnect()
         raise StopAsyncIteration
+
+    async def _step(self) -> None:
+        # (in a task of its own: whoever waits may be cancelled, as by `asyncio.wait_for()`, which
+        # would end the connection. It goes on, and what came is there when they ask again.)
+        if _in_asyncio():  # async only
+            if self._task is None:  # async only
+                self._task = asyncio.ensure_future(self._advance())  # async only
+            task = self._task  # async only
+            await asyncio.wait({task})  # async only
+            if self._task is task:  # async only
+                self._task = None  # async only
+            return None if self._closed and task.cancelled() else task.result()  # async only
+        await self._advance()
+
+    async def _advance(self) -> None:
+        """Reads once, or connects."""
+        try:
+            if self._lost:
+                await self._reconnect()
+            elif self._response is None:
+                await self._connect()
+            else:
+                await self._take()
+        except SlonbaseError as error:
+            if self._closed:
+                return
+            if self._lost or self._response is None or not may_pass(error):
+                await self._end()
+                raise
+            logger.warning("The realtime connection was lost: %s", error)
+            self._lost = True
+            await self._disconnect()
+            return
+        if self._lost and not self._closed:
+            await self._tell()
+
+    async def _tell(self) -> None:
+        """Says that the connection is back."""
+        try:
+            if self._on_reconnect:
+                result = self._on_reconnect()
+                if inspect.isawaitable(result):  # async only
+                    await result  # async only
+        finally:
+            self._lost = False
 
     async def _wait_for(self, matches: Callable[[T], bool], ends: float) -> T:
         """The first event that matches, on this very connection, until a time of the monotonic
@@ -113,12 +170,17 @@ class AsyncSubscription(Generic[T]):
 
     async def _take(self) -> list[tuple[str, str]]:
         """Reads what comes next, and keeps the events of the topics."""
-        assert self._chunks is not None
         self._reading = True
         try:
-            chunk = await self._chunks.__anext__()
+            # (looked at after `_reading` is set, as `close()` does it the other way round)
+            chunks = self._chunks
+            if self._closed or chunks is None:
+                raise SlonbaseError("The subscription was closed.")
+            chunk = await chunks.__anext__()
         except StopAsyncIteration:
             raise SlonbaseError("The server closed the realtime connection.") from None
+        except SlonbaseError:
+            raise
         except Exception as error:
             # (closing it while it is read may raise anything)
             if not self._closed and not isinstance(error, httpx.HTTPError):
@@ -129,7 +191,10 @@ class AsyncSubscription(Generic[T]):
         events = self._parser.feed(chunk)
         for name, data in events:
             if name in self._topics:
-                self._pending.append(self._convert(self._topics[name], parse_data(data)))
+                try:
+                    self._pending.append(self._convert(self._topics[name], parse_data(data)))
+                except (AttributeError, KeyError, TypeError, ValueError) as error:
+                    raise SlonbaseError("The server sent an event that can't be read.") from error
         return events
 
     async def _connect(self) -> None:
@@ -137,7 +202,7 @@ class AsyncSubscription(Generic[T]):
             "GET",
             "/api/realtime",
             headers={"Accept": "text/event-stream", "Cache-Control": "no-store"},
-            silence=SILENCE,
+            subscription=self,
         )
         self._parser = EventParser()
         self._response = response
@@ -146,9 +211,13 @@ class AsyncSubscription(Generic[T]):
             first = None
             while first is None:
                 first = next((data for name, data in await self._take() if name == CONNECT), None)
-            self._client_id = str((parse_data(first) or {}).get("clientId") or "")
+            data = parse_data(first)
+            self._client_id = str(data.get("clientId") or "") if isinstance(data, dict) else ""
+            if not self._client_id:
+                raise SlonbaseError("The server opened no realtime connection.")
             body = {"clientId": self._client_id, "subscriptions": list(self._topics)}
             await self._client._request("POST", "/api/realtime", body=body)
+            self._since = time.monotonic()
         except BaseException:
             await self._disconnect()
             raise
@@ -159,25 +228,31 @@ class AsyncSubscription(Generic[T]):
             await response.aclose()
 
     async def _reconnect(self) -> None:
-        await self._disconnect()
-        delay = FIRST_RETRY
-        while True:
+        if self._response is None and time.monotonic() - self._since > MAX_RETRY:
+            self._delay = FIRST_RETRY
+        while self._response is None:
             # (spread out, so that a restarted server isn't met by all its clients at once)
-            await sleep(delay * random.uniform(0.5, 1))
+            delay, self._delay = self._delay * random.uniform(0.5, 1), min(self._delay * 2, MAX_RETRY)
+            await self._pause(max(delay, self._asked))
             if self._closed:
                 return
             try:
                 await self._connect()
-                break
+                self._asked = 0.0
             except SlonbaseError as error:
+                if self._closed:
+                    return
                 if not may_pass(error):
-                    await self.aclose()
                     raise
-            delay = min(delay * 2, MAX_RETRY)
-        if self._on_reconnect and not self._closed:
-            result = self._on_reconnect()
-            if inspect.isawaitable(result):  # async only
-                await result  # async only
+                self._asked = min(seconds(error._retry_after), SILENCE)
+
+    async def _pause(self, delay: float) -> None:
+        """Waits, but not for long once it is closed."""
+        steps = math.ceil(delay / 0.25)
+        for _ in range(steps):
+            if self._closed:
+                return
+            await sleep(delay / steps)
 
 
 class AsyncRealtimeService:
@@ -207,3 +282,10 @@ class AsyncTopic:
         """Receives the topic's messages: what was published, as Python values."""
         topic = f"custom/{self.name}"
         return AsyncSubscription(self._client, {topic_key(topic, {}): topic}, lambda _, data: data, on_reconnect)
+
+
+def _in_asyncio() -> bool:  # async only
+    try:  # async only
+        return asyncio.get_running_loop() is not None  # async only
+    except RuntimeError:  # async only
+        return False  # async only

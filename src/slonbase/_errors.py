@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
@@ -27,8 +28,8 @@ class SlonbaseError(Exception):
     ) -> None:
         self.status = status
         """The HTTP status, or 0 when there was no answer."""
-        self.url = url
-        """The address that was requested."""
+        self.url = re.sub(r"([?&]token=)[^&#]+", r"\1***", url)
+        """The address that was requested, without a file token: errors end up in logs."""
         self.response: dict[str, Any] = dict(response or {})
         """The server's JSON answer (``{"status", "message", "data"}``), or ``{}``."""
         said = self.response.get("message")
