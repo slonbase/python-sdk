@@ -68,8 +68,15 @@ class AuthStore:
 
     def save(self, token: str, record: Record | None = None) -> None:
         self._state = (token, record)
+        failure: Exception | None = None
         for listener in list(self._listeners):
-            listener(token, record)
+            # (one that fails must not keep another from saving a sign-out)
+            try:
+                listener(token, record)
+            except Exception as error:
+                failure = failure or error
+        if failure:
+            raise failure
 
     def clear(self) -> None:
         """Signs out this client. The token itself stays valid: see ``revoke_tokens()``."""

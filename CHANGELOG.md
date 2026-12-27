@@ -12,8 +12,9 @@ Security, **upgrade now**:
   whole batch.
 - Processes that were forked from one client, as by `multiprocessing` or a web server that loads the app
   first, could read each other's answers. Each now has connections of its own.
-- Errors no longer show a token that has a line break or a space at its end, nor the file token in
-  `error.url`, and the `repr()` of a sign-in no longer shows its token.
+- Errors no longer show a token that has a line break or a space at its end, nor a file token, not even
+  that of an address that the server redirects to, and the `repr()` of a sign-in no longer shows its token.
+- An `on_change` listener that raises keeps no other listener from saving a sign-out.
 - `with_options(headers=...)` replaces a header whatever its case. `authorization` over
   `Authorization` sent both.
 

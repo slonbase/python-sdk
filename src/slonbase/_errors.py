@@ -28,12 +28,13 @@ class SlonbaseError(Exception):
     ) -> None:
         self.status = status
         """The HTTP status, or 0 when there was no answer."""
-        self.url = re.sub(r"([?&]token=)[^&#]+", r"\1***", url)
+        self.url = _hidden(url)
         """The address that was requested, without a file token: errors end up in logs."""
         self.response: dict[str, Any] = dict(response or {})
         """The server's JSON answer (``{"status", "message", "data"}``), or ``{}``."""
         said = self.response.get("message")
-        self.message: str = (said if isinstance(said, str) else "") or message or "The request failed."
+        # (it may name an address, as where the server redirects to)
+        self.message: str = _hidden((said if isinstance(said, str) else "") or message) or "The request failed."
         self._retry_after = ""
         super().__init__(self.message)
 
@@ -56,6 +57,11 @@ class SlonbaseError(Exception):
             for name, error in data.items()
             if isinstance(error, Mapping) and isinstance(error.get("message"), str)
         }
+
+
+def _hidden(text: str) -> str:
+    """Without the file tokens of the addresses in it."""
+    return re.sub(r"([?&]token=)[^&#\s'\"]+", r"\1***", text)
 
 
 def _restore(message: str, status: int, url: str, response: dict[str, Any]) -> SlonbaseError:

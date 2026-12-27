@@ -318,3 +318,12 @@ def test_no_web_browser(monkeypatch):
     streams = Streams(monkeypatch, httpx.Response(200, json={"oauth2": {"providers": [provider]}}), [CONNECTED])
     with pytest.raises(SlonbaseError, match="open_url"):
         streams.sb.collection("users").auth_with_oauth2("x", webbrowser.open)
+
+
+def test_the_address_of_a_provider(monkeypatch):
+    provider = {"name": "x", "authURL": "file:///etc/hosts?r=", "codeVerifier": "v"}
+    streams = Streams(monkeypatch, httpx.Response(200, json={"oauth2": {"providers": [provider]}}), [CONNECTED])
+    opened = []
+    with pytest.raises(SlonbaseError, match="address"):
+        streams.sb.collection("users").auth_with_oauth2("x", opened.append)
+    assert opened == []

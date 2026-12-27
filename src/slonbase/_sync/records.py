@@ -93,7 +93,7 @@ class RecordService:
     ) -> list[Record]:
         """Every record, asked for ``batch`` at a time. For very many, see :meth:`iterate`."""
         # (each page would be shuffled anew, and repeat records of the others)
-        shuffled = joined(sort) == "@random"
+        shuffled = re.match(r"\s*[+-]?@random\s*(,|$)", joined(sort) or "") is not None
         pages = self._pages(batch, filter=filter, sort=None if shuffled else sort, expand=expand, fields=fields)
         records = [record for page in pages for record in page]
         if shuffled:
@@ -143,7 +143,7 @@ class RecordService:
                     if more.items:
                         raise ValueError(
                             "`@random` shuffles each page anew, so that pages repeat and miss records. "
-                            'Use get_full_list(sort="@random"), or a larger `batch`.'
+                            "Use get_full_list() with `@random` first, or a larger `batch`."
                         ) from None
             yield result.items
             # (there is none from an older server)
@@ -469,6 +469,9 @@ class RecordService:
             # (the provider hands the state on to the server, which sends the code to this connection)
             state = answers._client_id
             address = urlsplit(found["authURL"] + quote(redirect_url, safe=""))
+            if address.scheme not in ("http", "https"):
+                # (a browser would open a local file, or another program)
+                raise SlonbaseError("The provider's address isn't one of the web.")
             query = {**dict(parse_qsl(address.query, keep_blank_values=True)), "state": state}
             if scopes:
                 query["scope"] = scopes if isinstance(scopes, str) else " ".join(scopes)

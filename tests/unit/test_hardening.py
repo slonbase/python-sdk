@@ -260,6 +260,10 @@ def test_random_and_nearest_give_each_record_once():
     assert all("sort" not in request.url.params for request in requests)
 
     seen = []
+    for sort in ("-@random", "@random,id"):
+        assert len(posts.get_full_list(sort=sort, batch=10)) == 50
+    with pytest.raises(ValueError, match="@random"):
+        posts.get_full_list(sort="id,@random", batch=10)
     with pytest.raises(ValueError, match="@random"):
         for record in posts.iterate(sort="@random", batch=10):
             seen.append(record)
@@ -313,3 +317,30 @@ def test_a_host_that_can_not_be_one() -> None:
 def test_a_store_with_a_token_only_is_signed_in() -> None:
     assert repr(AuthStore("a.b.c")) == "<AuthStore signed in>"
     assert repr(AuthStore()) == "<AuthStore signed out>"
+
+
+def test_a_redirect_does_not_show_a_file_token() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(301, headers={"location": str(request.url).replace("http:", "https:")})
+
+    http = httpx.Client(transport=httpx.MockTransport(answer))
+    with pytest.raises(SlonbaseError) as raised:
+        Slonbase("http://a.test", http_client=http).files.download(
+            {"id": "r", "collectionId": "c"}, "a.txt", token="SECRET"
+        )
+    assert "https://a.test/api/files/c/r/a.txt?token=***'. Use" in str(raised.value)
+    assert "SECRET" not in repr(vars(raised.value))
+
+
+def test_a_listener_that_fails_keeps_no_other_from_a_sign_out() -> None:
+    store = AuthStore("a.b.c")
+    told = []
+
+    def fail(*_: object) -> None:
+        raise RuntimeError("a bug")
+
+    store.on_change(fail)
+    store.on_change(lambda token, _: told.append(token))
+    with pytest.raises(RuntimeError):
+        store.clear()
+    assert told == [""]
