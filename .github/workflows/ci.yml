@@ -16,8 +16,8 @@ concurrency:
 env:
   UV_VERSION: "0.11.32"
   # the server the tests run against, and its archive's hash from the release's SHA256SUMS
-  SLONBASE_VERSION: "2.8.3"
-  SLONBASE_SHA256: "70dfda71b6a1a0a31b7a7b3dbcd0afc95ae716e615039b991e94bc8ef0a0af4d"
+  SLONBASE_VERSION: "2.8.4"
+  SLONBASE_SHA256: "6a22c4d7567f69f2dbc5deceb75a548b4229472aaf0e10ccc4d655661e83af65"
 
 jobs:
   unit:
