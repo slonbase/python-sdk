@@ -9,6 +9,7 @@ import threading
 import time
 import webbrowser
 
+import anyio
 import httpx
 import pytest
 
@@ -43,7 +44,8 @@ class Server:
             threading.Thread(target=self.serve, args=(connection, self.connections), daemon=True).start()
 
     def serve(self, connection, number):
-        with connection:
+        # (a client that goes away may do so at any time)
+        with connection, contextlib.suppress(ConnectionError):
             file = connection.makefile("rb")
             while line := file.readline():
                 length = 0
@@ -159,6 +161,133 @@ def test_cancelled_while_it_reconnects(server):
 
     assert asyncio.run(asyncio.wait_for(run(), 10)) == "back"
     assert told == [1]
+
+
+def count_open(server):
+    """Streams that write until their connection is closed, and how many there are."""
+    server.open = set()
+
+    def stream(send, number):
+        server.open.add(number)
+        try:
+            while not server.stopped.wait(0.01):
+                send("custom/b", 0)
+        finally:
+            server.open.discard(number)
+
+    server.stream = stream
+
+
+async def none_open(server):
+    for _ in range(100):
+        if not server.open:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{len(server.open)} connections are still open")
+
+
+async def read(events):
+    async with events:
+        async for _ in events:
+            pass
+
+
+def test_no_connection_stays_open_however_it_ends(server, monkeypatch):
+    count_open(server)
+    monkeypatch.setattr(async_realtime, "FIRST_RETRY", 0.01)
+
+    async def main():
+        async with AsyncSlonbase(server.url) as sb:
+            # by a cancel scope, which cancels at every `await`
+            for i in range(20):
+                with anyio.move_on_after(0.02 + i / 1000):
+                    await read(sb.topic("a").subscribe())
+            await none_open(server)
+            # by a task that is cancelled while another one closes it, and by several at once
+            subscriptions = [sb.topic("a").subscribe() for _ in range(20)]
+            loops = [asyncio.create_task(read(events)) for events in subscriptions]
+            await asyncio.sleep(0.3)
+            closing = [asyncio.create_task(events.aclose()) for events in subscriptions * 2]
+            await asyncio.sleep(0)
+            for loop in loops:
+                loop.cancel()
+            await asyncio.gather(*loops, *closing, return_exceptions=True)
+            await none_open(server)
+
+    asyncio.run(main())
+
+
+def test_cancelled_in_on_reconnect(server):
+    count_open(server)
+    stream, server.stream = server.stream, lambda send, number: number > 1 and stream(send, number)
+
+    async def main():
+        async with AsyncSlonbase(server.url) as sb:
+            called = asyncio.Event()
+
+            async def load():
+                called.set()
+                await asyncio.sleep(60)
+
+            with anyio.CancelScope() as scope:
+                loop = asyncio.ensure_future(called.wait())
+                loop.add_done_callback(lambda _: scope.cancel())
+                await read(sb.topic("a").subscribe(on_reconnect=load))
+            assert called.is_set()
+            await none_open(server)
+
+    asyncio.run(asyncio.wait_for(main(), 10))
+
+
+@pytest.mark.parametrize("kind", ["threads", "tasks"])
+def test_closing_a_client_whose_loops_reconnect(server, kind, monkeypatch):
+    monkeypatch.setattr(realtime, "FIRST_RETRY", 0.01)
+    monkeypatch.setattr(async_realtime, "FIRST_RETRY", 0.01)
+    server.stream = lambda *_: None
+    errors = []
+
+    def loop(sb):
+        try:
+            with sb.topic("a").subscribe() as events:
+                for _ in events:
+                    pass
+        except Exception as error:
+            errors.append(error)
+
+    async def main():
+        sb = AsyncSlonbase(server.url, retries=0)
+        loops = [asyncio.create_task(read(sb.topic("a").subscribe())) for _ in range(40)]
+        await asyncio.sleep(0.4)
+        await sb.aclose()
+        errors.extend(filter(None, await asyncio.gather(*loops, return_exceptions=True)))
+
+    if kind == "tasks":
+        asyncio.run(main())
+    else:
+        sb = Slonbase(server.url, retries=0)
+        threads = [threading.Thread(target=loop, args=(sb,)) for _ in range(40)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.4)
+        sb.close()
+        for thread in threads:
+            thread.join(10)
+    assert errors == []
+
+
+def test_reading_in_on_reconnect(server):
+    server.stream = lambda *_: None
+    refused = pytest.raises(RuntimeError, match="on_reconnect")
+    with Slonbase(server.url) as sb, sb.topic("a").subscribe(on_reconnect=lambda: next(events)) as events, refused:
+        next(events)
+
+    async def main():
+        sb = AsyncSlonbase(server.url)
+        async with sb, sb.topic("a").subscribe(on_reconnect=lambda: anext(events)) as events:
+            with pytest.raises(RuntimeError, match="on_reconnect"):
+                await anext(events)
+
+    asyncio.run(asyncio.wait_for(main(), 10))
 
 
 def test_many_subscriptions_leave_room_for_requests(server):

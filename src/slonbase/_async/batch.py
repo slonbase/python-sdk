@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from .._encode import Texts, joined, query_string, segment, to_batch_body
+from .._encode import Form, Texts, joined, query_string, segment, to_batch_body
 
 if TYPE_CHECKING:
     from .client import AsyncSlonbase
@@ -22,7 +22,12 @@ class AsyncBatch:
     async def send(self) -> list[dict[str, Any]]:
         """Sends the writes. The answers are in the same order: ``{"status", "body"}``."""
         body = to_batch_body(self._requests)
-        answers: list[dict[str, Any]] = await self._client._data("/api/batch", method="POST", body=body, kind=list)
+        try:
+            answers: list[dict[str, Any]] = await self._client._data("/api/batch", method="POST", body=body, kind=list)
+        finally:
+            # (of a request that was refused before it was sent, nobody closed the files)
+            if isinstance(body, Form):
+                body.close()
         return answers
 
 

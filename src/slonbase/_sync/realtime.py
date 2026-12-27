@@ -26,6 +26,8 @@ T = TypeVar("T")
 
 logger = logging.getLogger("slonbase")
 
+_OWN = "`on_reconnect` can't read from its own subscription."
+
 
 class Subscription(Generic[T]):
     """Events as they happen: loop over it, inside an ``with`` block that ends it.
@@ -56,6 +58,7 @@ class Subscription(Generic[T]):
         self._delay = FIRST_RETRY
         self._since = 0.0
         self._asked = 0.0
+        self._telling = False
         # (the id the server knows the connection by: one that comes back has another)
         self._client_id = ""
 
@@ -65,7 +68,7 @@ class Subscription(Generic[T]):
         try:
             if self._response is None and not self._closed:
                 self._connect()
-        except SlonbaseError:
+        except (SlonbaseError, RuntimeError):
             # (closed by another thread or task, the loop over it just ends)
             if not self._closed:
                 raise
@@ -109,6 +112,8 @@ class Subscription(Generic[T]):
     def _step(self) -> None:
         # (in a task of its own: whoever waits may be cancelled, as by `asyncio.wait_for()`, which
         # would end the connection. It goes on, and what came is there when they ask again.)
+        if self._telling:
+            raise RuntimeError(_OWN)
         self._advance()
 
     def _advance(self) -> None:
@@ -130,16 +135,21 @@ class Subscription(Generic[T]):
             self._lost = True
             self._disconnect()
             return
+        except RuntimeError:
+            # (the client was closed)
+            if not self._closed:
+                raise
         if self._lost and not self._closed:
             self._tell()
 
     def _tell(self) -> None:
         """Says that the connection is back."""
+        self._telling = True
         try:
             if self._on_reconnect:
                 result = self._on_reconnect()
         finally:
-            self._lost = False
+            self._lost = self._telling = False
 
     def _wait_for(self, matches: Callable[[T], bool], ends: float) -> T:
         """The first event that matches, on this very connection, until a time of the monotonic
@@ -266,5 +276,7 @@ class Topic:
         """Receives the topic's messages: what was published, as Python values."""
         topic = f"custom/{self.name}"
         return Subscription(self._client, {topic_key(topic, {}): topic}, lambda _, data: data, on_reconnect)
+
+
 
 

@@ -4,12 +4,14 @@ import base64
 import enum
 import io
 import json
+from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import pytest
 from test_client import EMPTY, mocked, token
 
-from slonbase import AuthStore, FileUpload, Slonbase, SlonbaseError
+from slonbase import AuthResult, AuthStore, FileUpload, Record, Slonbase, SlonbaseError
 
 SECRET = "sb_THE_SECRET"
 
@@ -330,6 +332,43 @@ def test_a_redirect_does_not_show_a_file_token() -> None:
         )
     assert "https://a.test/api/files/c/r/a.txt?token=***'. Use" in str(raised.value)
     assert "SECRET" not in repr(vars(raised.value))
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+def test_a_redirect_with_the_address_encoded_in_it(times: int) -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        address = f"{request.url}&thumb=1x1"
+        for _ in range(times):
+            address = quote(address, safe="")
+        return httpx.Response(302, headers={"location": f"https://login.test/?rd={address}&by=proxy"})
+
+    http = httpx.Client(transport=httpx.MockTransport(answer))
+    with pytest.raises(SlonbaseError) as raised:
+        Slonbase("http://a.test", http_client=http).files.download(
+            {"id": "r", "collectionId": "c"}, "a.txt", token="SECRET"
+        )
+    assert "SECRET" not in str(raised.value)
+    assert "https://login.test/?rd=" in str(raised.value)
+    assert "1x1&by=proxy" in str(raised.value), "only the token is hidden"
+
+
+def test_the_repr_of_an_oauth2_sign_in() -> None:
+    shown = repr(AuthResult("SECRET", Record(id="u"), {"accessToken": "SECRET"}))
+    assert "SECRET" not in shown
+    assert "'u'" in shown
+
+
+def test_a_batch_that_is_refused_closes_its_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "a.txt"
+    path.write_text("a")
+    opened = []
+    real = Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *args: opened.append(real(self, *args)) or opened[-1])
+    batch = Slonbase("http://a.test", token="bad\n").create_batch()
+    batch.collection("a").create({"file": path})
+    with pytest.raises(SlonbaseError):
+        batch.send()
+    assert [file.closed for file in opened] == [True]
 
 
 def test_a_listener_that_fails_keeps_no_other_from_a_sign_out() -> None:

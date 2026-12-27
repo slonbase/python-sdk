@@ -27,6 +27,8 @@ T = TypeVar("T")
 
 logger = logging.getLogger("slonbase")
 
+_OWN = "`on_reconnect` can't read from its own subscription."
+
 
 class AsyncSubscription(Generic[T]):
     """Events as they happen: loop over it, inside an ``async with`` block that ends it.
@@ -57,7 +59,9 @@ class AsyncSubscription(Generic[T]):
         self._delay = FIRST_RETRY
         self._since = 0.0
         self._asked = 0.0
+        self._telling = False
         self._task: asyncio.Task[None] | None = None  # async only
+        self._stopped: asyncio.Task[None] | None = None  # async only
         # (the id the server knows the connection by: one that comes back has another)
         self._client_id = ""
 
@@ -67,7 +71,7 @@ class AsyncSubscription(Generic[T]):
         try:
             if self._response is None and not self._closed:
                 await self._connect()
-        except SlonbaseError:
+        except (SlonbaseError, RuntimeError):
             # (closed by another thread or task, the loop over it just ends)
             if not self._closed:
                 raise
@@ -86,8 +90,16 @@ class AsyncSubscription(Generic[T]):
         self._closed = True
         task = self._task  # async only
         if task is not None and task is not asyncio.current_task():  # async only
-            task.cancel()  # async only
-            await asyncio.gather(task, return_exceptions=True)  # async only
+            # (once, and not by `gather()`, which hands on each cancellation:  # async only
+            # a second one would interrupt it while it closes the connection)  # async only
+            if self._stopped is not task:  # async only
+                self._stopped = task  # async only
+                task.cancel()  # async only
+                task.add_done_callback(_seen)  # async only
+            try:  # async only
+                await asyncio.wait({task})  # async only
+            finally:  # async only
+                await self._end()  # async only
         await self._end()
 
     async def _end(self) -> None:
@@ -119,10 +131,14 @@ class AsyncSubscription(Generic[T]):
             if self._task is None:  # async only
                 self._task = asyncio.ensure_future(self._advance())  # async only
             task = self._task  # async only
+            if task is asyncio.current_task():  # async only
+                raise RuntimeError(_OWN)  # async only
             await asyncio.wait({task})  # async only
             if self._task is task:  # async only
                 self._task = None  # async only
             return None if self._closed and task.cancelled() else task.result()  # async only
+        if self._telling:
+            raise RuntimeError(_OWN)
         await self._advance()
 
     async def _advance(self) -> None:
@@ -144,18 +160,23 @@ class AsyncSubscription(Generic[T]):
             self._lost = True
             await self._disconnect()
             return
+        except RuntimeError:
+            # (the client was closed)
+            if not self._closed:
+                raise
         if self._lost and not self._closed:
             await self._tell()
 
     async def _tell(self) -> None:
         """Says that the connection is back."""
+        self._telling = True
         try:
             if self._on_reconnect:
                 result = self._on_reconnect()
                 if inspect.isawaitable(result):  # async only
                     await result  # async only
         finally:
-            self._lost = False
+            self._lost = self._telling = False
 
     async def _wait_for(self, matches: Callable[[T], bool], ends: float) -> T:
         """The first event that matches, on this very connection, until a time of the monotonic
@@ -282,6 +303,12 @@ class AsyncTopic:
         """Receives the topic's messages: what was published, as Python values."""
         topic = f"custom/{self.name}"
         return AsyncSubscription(self._client, {topic_key(topic, {}): topic}, lambda _, data: data, on_reconnect)
+
+
+def _seen(task: asyncio.Task[None]) -> None:  # async only
+    # (nobody asks for an error of one that was closed, and asyncio would complain)  # async only
+    if not task.cancelled():  # async only
+        task.exception()  # async only
 
 
 def _in_asyncio() -> bool:  # async only

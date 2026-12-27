@@ -58,8 +58,11 @@ class AsyncConnections:
     async def aclose(self) -> None:
         self._check_loop()  # async only
         with self._lock:
-            self._closed = self._given is None
             subscriptions = list(self._subscriptions)
+            # (before anything else, so that one that reconnects just now ends, and doesn't fail)
+            for subscription in subscriptions:
+                subscription._closed = True
+            self._closed = self._given is None
             clients = [self._http, self._streams]
         for subscription in subscriptions:
             await subscription.aclose()

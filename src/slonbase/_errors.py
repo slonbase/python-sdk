@@ -59,9 +59,15 @@ class SlonbaseError(Exception):
         }
 
 
+# (the address may also be within another one, and encoded for it once or more)
+_FILE_TOKEN = re.compile(
+    r"((?:[?&]|%(?:25)*(?:3f|26))token(?:=|%(?:25)*3d))(?:(?!%(?:25)*(?:26|23))[^&#\s'\"])+", re.IGNORECASE
+)
+
+
 def _hidden(text: str) -> str:
     """Without the file tokens of the addresses in it."""
-    return re.sub(r"([?&]token=)[^&#\s'\"]+", r"\1***", text)
+    return _FILE_TOKEN.sub(r"\1***", text)
 
 
 def _restore(message: str, status: int, url: str, response: dict[str, Any]) -> SlonbaseError:

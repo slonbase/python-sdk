@@ -13,7 +13,8 @@ Security, **upgrade now**:
 - Processes that were forked from one client, as by `multiprocessing` or a web server that loads the app
   first, could read each other's answers. Each now has connections of its own.
 - Errors no longer show a token that has a line break or a space at its end, nor a file token, not even
-  that of an address that the server redirects to, and the `repr()` of a sign-in no longer shows its token.
+  that of an address that the server redirects to. The `repr()` of a sign-in no longer shows its token,
+  nor those of an OAuth2 provider.
 - An `on_change` listener that raises keeps no other listener from saving a sign-out.
 - `with_options(headers=...)` replaces a header whatever its case. `authorization` over
   `Authorization` sent both.
@@ -21,12 +22,12 @@ Security, **upgrade now**:
 Fixed, in realtime:
 
 - `asyncio.wait_for(anext(events), ...)` no longer ends the connection and loses events.
-- `events.close()` and `sb.close()` end a loop at once while it reconnects, and also with asyncio while
-  it waits for the server.
+- `events.close()` and `sb.close()` end a loop at once while it waits to reconnect. While it waits for
+  the server's answer, asyncio does too, and the blocking client after its `timeout` at most.
 - Subscriptions no longer take the connections that requests need: past 100 of them, both failed.
 - A subscription that was cancelled while it reconnected still comes back, and calls `on_reconnect`.
 - Connections that are cut again and again are reopened more and more slowly, and not before the time
-  the server asks for.
+  the server asks for, up to 90 seconds.
 
 Fixed:
 
