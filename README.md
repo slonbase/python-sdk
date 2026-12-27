@@ -34,7 +34,7 @@ async with AsyncSlonbase("https://app.example.com") as sb:
     posts = await sb.collection("posts").get_list()
 ```
 
-> Before 1.0, a minor version can change the API: see the [changelog](CHANGELOG.md). It is tested
+> Before 1.0, a minor version can change the API: see the [changelog](https://github.com/slonbase/python-sdk/blob/main/CHANGELOG.md). It is tested
 > with slonbase 2.8.
 
 ## Records
@@ -268,4 +268,4 @@ uv run scripts/test_server.sh
 
 ## License
 
-[Apache 2.0](LICENSE). slonbase isn't affiliated with PocketBase.
+[Apache 2.0](https://github.com/slonbase/python-sdk/blob/main/LICENSE). slonbase isn't affiliated with PocketBase.

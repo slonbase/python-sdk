@@ -3,6 +3,14 @@
 The versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version can
 change the API.
 
+## 0.3.1
+
+- The files on PyPI are signed: each has an attestation that it was built from this repository, by
+  its release workflow.
+- The links to the changelog and the license work on the project's page on PyPI.
+
+Nothing changes in the client itself.
+
 ## 0.3.0
 
 Security, **upgrade now**:
