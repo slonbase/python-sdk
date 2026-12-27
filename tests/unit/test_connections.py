@@ -164,8 +164,16 @@ def test_cancelled_while_it_reconnects(server):
 
 
 def count_open(server):
-    """Streams that write until their connection is closed, and how many there are."""
-    server.open = set()
+    """Streams that write until their connection is closed, and what is open: these, and all connections."""
+    server.open, server.connected = set(), set()
+    serve = server.serve
+
+    def counted(connection, number):
+        server.connected.add(number)
+        try:
+            serve(connection, number)
+        finally:
+            server.connected.discard(number)
 
     def stream(send, number):
         server.open.add(number)
@@ -175,15 +183,15 @@ def count_open(server):
         finally:
             server.open.discard(number)
 
-    server.stream = stream
+    server.serve, server.stream = counted, stream
 
 
-async def none_open(server):
+async def none_left(numbers):
     for _ in range(100):
-        if not server.open:
+        if not numbers:
             return
         await asyncio.sleep(0.02)
-    raise AssertionError(f"{len(server.open)} connections are still open")
+    raise AssertionError(f"{len(numbers)} are still open")
 
 
 async def read(events):
@@ -202,7 +210,7 @@ def test_no_connection_stays_open_however_it_ends(server, monkeypatch):
             for i in range(20):
                 with anyio.move_on_after(0.02 + i / 1000):
                     await read(sb.topic("a").subscribe())
-            await none_open(server)
+            await none_left(server.open)
             # by a task that is cancelled while another one closes it, and by several at once
             subscriptions = [sb.topic("a").subscribe() for _ in range(20)]
             loops = [asyncio.create_task(read(events)) for events in subscriptions]
@@ -212,9 +220,54 @@ def test_no_connection_stays_open_however_it_ends(server, monkeypatch):
             for loop in loops:
                 loop.cancel()
             await asyncio.gather(*loops, *closing, return_exceptions=True)
-            await none_open(server)
+            await none_left(server.open)
 
     asyncio.run(main())
+
+
+def test_closing_a_client_while_cancelled(server):
+    count_open(server)
+
+    async def main():
+        # a client for each visitor, who leaves
+        clients = []
+        for _ in range(20):
+            with anyio.move_on_after(0.03):
+                sb = AsyncSlonbase(server.url)
+                clients.append(sb)
+                async with sb:
+                    await read(sb.topic("a").subscribe())
+        await none_left(server.connected)
+        # one client for several loops, which hear nothing
+        server.stream = lambda *_: server.stopped.wait()
+        before = server.streams
+        sb = AsyncSlonbase(server.url)
+        loops = [asyncio.create_task(read(sb.topic("a").subscribe())) for _ in range(10)]
+        while server.streams < before + 10:
+            await asyncio.sleep(0.01)
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await sb.aclose()
+        await asyncio.wait_for(asyncio.gather(*loops), 5)
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+
+
+def test_a_subscription_that_fails_to_close_keeps_no_other_open(server, monkeypatch):
+    count_open(server)
+    sb = Slonbase(server.url)
+    first, second = sb.topic("a").subscribe(), sb.topic("b").subscribe()
+    first.__enter__()
+    second.__enter__()
+
+    def fail():
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(first, "close", fail)
+    monkeypatch.setattr(second, "close", fail)
+    with pytest.raises(RuntimeError, match="a bug"):
+        sb.close()
+    asyncio.run(none_left(server.connected))
 
 
 def test_cancelled_in_on_reconnect(server):
@@ -234,7 +287,7 @@ def test_cancelled_in_on_reconnect(server):
                 loop.add_done_callback(lambda _: scope.cancel())
                 await read(sb.topic("a").subscribe(on_reconnect=load))
             assert called.is_set()
-            await none_open(server)
+            await none_left(server.open)
 
     asyncio.run(asyncio.wait_for(main(), 10))
 

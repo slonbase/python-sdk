@@ -64,11 +64,16 @@ class AsyncConnections:
                 subscription._closed = True
             self._closed = self._given is None
             clients = [self._http, self._streams]
-        for subscription in subscriptions:
-            await subscription.aclose()
-        for client in clients:
-            if client is not None:
-                await client.aclose()
+        # (each of them, also when one fails, or when whoever waits here is cancelled)
+        failure: BaseException | None = None
+        for one in (*subscriptions, *clients):
+            try:
+                if one is not None:
+                    await one.aclose()
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
     def _check_loop(self) -> None:  # async only
         try:  # async only

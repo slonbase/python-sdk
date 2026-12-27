@@ -62,11 +62,16 @@ class Connections:
                 subscription._closed = True
             self._closed = self._given is None
             clients = [self._http, self._streams]
-        for subscription in subscriptions:
-            subscription.close()
-        for client in clients:
-            if client is not None:
-                client.close()
+        # (each of them, also when one fails, or when whoever waits here is cancelled)
+        failure: BaseException | None = None
+        for one in (*subscriptions, *clients):
+            try:
+                if one is not None:
+                    one.close()
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
 
     def _check(self) -> None:
